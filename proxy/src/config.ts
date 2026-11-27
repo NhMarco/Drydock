@@ -250,7 +250,7 @@ export function loadConfig(): Config {
     depotboxLuaTimeoutMs: integer("DEPOTBOX_LUA_TIMEOUT_MS", 90_000),
     fileCacheTtlSeconds: integer("FILE_CACHE_TTL_SECONDS", 86_400),
 
-    depotboxBase: optional("DEPOTBOX_BASE", "https://depotbox.org").replace(/\/+$/, ""),
+    depotboxBase: optional("DEPOTBOX_BASE", "https://depotbox.lol").replace(/\/+$/, ""),
     depotboxApiKey: credential("DEPOTBOX_API_KEY", "depotbox"),
 
     ryuBase: optional("RYU_API_BASE", "https://generator.ryuu.lol").replace(/\/+$/, ""),

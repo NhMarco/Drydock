@@ -11,7 +11,7 @@ is tried first; the others fill what it is missing, so one being down does not t
 | Provider | Credential | Notes |
 | --- | --- | --- |
 | `ryu` | `RYU_AUTH_CODE` | **The default.** `generator.ryuu.lol`; `secure_download` returns the manifests+lua ZIP |
-| `depotbox` | `DEPOTBOX_API_KEY` | `depotbox.org`; builds Lua on demand (`DEPOTBOX_LUA_TIMEOUT_MS`, default 90 s) and lists no tags |
+| `depotbox` | `DEPOTBOX_API_KEY` | `depotbox.lol`; builds Lua on demand (`DEPOTBOX_LUA_TIMEOUT_MS`, default 90 s) and lists no tags |
 | `steamtools` | `STEAMTOOLS_API_KEY` | `api.steamtools.app`; also backs `/v1/app-info`. The key allows 85 requests/min plus a daily quota |
 
 `PROVIDER_SOURCES` defaults to `ryu` alone. A provider that is not listed is fully off and is never

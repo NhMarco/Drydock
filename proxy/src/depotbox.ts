@@ -1,4 +1,4 @@
-// Client for the DepotBox API (https://depotbox.org), an upstream for the gamelist, per-app Lua and
+// Client for the DepotBox API (https://depotbox.lol), an upstream for the gamelist, per-app Lua and
 // depot packages. The private API key lives only here, server-side, and is never exposed to proxy
 // clients. Errors are surfaced as UpstreamError so the routes can map them uniformly.
 //
