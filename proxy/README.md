@@ -144,7 +144,8 @@ METHOD \n PATH_AND_QUERY \n TIMESTAMP \n NONCE
 - `TIMESTAMP` / `NONCE` — identical to the header values.
 
 The proxy rejects the request (`401`) if the signature is invalid, the timestamp is outside
-`HMAC_WINDOW_SECONDS` (default ±60 s), or the nonce was already used (replay).
+`HMAC_WINDOW_SECONDS` (default ±300 s), or the nonce was already used (replay). A client whose clock
+is further off takes the proxy's time from the `Date` header of its answers and signs with that.
 
 ### Known-answer test vector
 

@@ -277,7 +277,7 @@ export function loadConfig(): Config {
 
     // Auth is only truly optional when explicitly disabled (local testing).
     hmacSecrets: requireAuth ? secretList("DRYDOCK_HMAC_SECRET") : [],
-    hmacWindowSeconds: integer("HMAC_WINDOW_SECONDS", 60),
+    hmacWindowSeconds: integer("HMAC_WINDOW_SECONDS", 300),
 
     gamelistRefreshMinutes: integer("GAMELIST_REFRESH_MINUTES", 60),
     filterNsfw: boolean("FILTER_NSFW", false),

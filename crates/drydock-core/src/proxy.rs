@@ -14,7 +14,7 @@
 //! verified against the git-blob SHA the proxy advertised.
 
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -22,7 +22,7 @@ use hmac::{Hmac, Mac};
 use rand::RngCore;
 use reqwest::StatusCode;
 use reqwest::blocking::{Client, RequestBuilder, Response};
-use reqwest::header::{AUTHORIZATION, USER_AGENT};
+use reqwest::header::{AUTHORIZATION, DATE, USER_AGENT};
 use serde::Deserialize;
 use sha2::Sha256;
 use thiserror::Error;
@@ -72,7 +72,7 @@ impl ProxyClient {
     /// `{ appid, name, tags }` (NSFW filtered, tag prefixes stripped). Entries with a zero App ID
     /// or empty name are skipped; duplicate App IDs keep their first occurrence.
     pub fn fetch_catalog(&self) -> Result<Vec<CatalogApp>, ProxyError> {
-        let response = self.send(self.signed_get("/v1/gamelist")?)?;
+        let response = self.send("/v1/gamelist")?;
         let bytes = read_capped(response, MAXIMUM_CATALOG_BYTES)?;
         let list: GamelistDto = serde_json::from_slice(&bytes)?;
 
@@ -107,7 +107,7 @@ impl ProxyClient {
             Some(source) => format!("/v1/lua/{app_id}?source={source}"),
             None => format!("/v1/lua/{app_id}"),
         };
-        let response = self.send(self.signed_get(&path)?)?;
+        let response = self.send(&path)?;
         let bytes = read_capped(response, MAXIMUM_LUA_BYTES)?;
         if bytes.is_empty() || !looks_like_lua(&bytes) {
             return Err(ProxyError::InvalidLua(app_id));
@@ -117,7 +117,7 @@ impl ProxyClient {
 
     /// Returns the manifest describing the current Steam Service files and version.
     pub fn steam_service_manifest(&self) -> Result<SteamServiceManifest, ProxyError> {
-        let response = self.send(self.signed_get("/v1/service/manifest")?)?;
+        let response = self.send("/v1/service/manifest")?;
         let bytes = read_capped(response, MAXIMUM_MANIFEST_BYTES)?;
         let manifest: ServiceManifestDto = serde_json::from_slice(&bytes)?;
         Ok(SteamServiceManifest {
@@ -158,7 +158,7 @@ impl ProxyClient {
     /// [`ProxyError::MagicfilesUnavailable`] so the UI can say the game is not supported for Ubisoft
     /// activation rather than showing a hard error.
     pub fn magicfiles(&self, app_id: u32) -> Result<Vec<u8>, ProxyError> {
-        let response = self.signed_get(&format!("/v1/magicfiles/{app_id}"))?.send()?;
+        let response = self.get(&format!("/v1/magicfiles/{app_id}"), None)?;
         if response.status() == StatusCode::NOT_FOUND {
             return Err(ProxyError::MagicfilesUnavailable(app_id));
         }
@@ -174,7 +174,7 @@ impl ProxyClient {
             #[serde(default)]
             sources: Vec<crate::sources::ProxySource>,
         }
-        let response = self.send(self.signed_get(&format!("/v1/sources/{app_id}"))?)?;
+        let response = self.send(&format!("/v1/sources/{app_id}"))?;
         let bytes = read_capped(response, MAXIMUM_MANIFEST_BYTES)?;
         Ok(serde_json::from_slice::<SourcesDto>(&bytes)?.sources)
     }
@@ -209,7 +209,7 @@ impl ProxyClient {
         };
         // The upstream packages the depot on demand, which can take minutes for a large title, so
         // override the client's default request timeout with a generous one.
-        let response = self.signed_get(&path)?.timeout(Duration::from_secs(600)).send()?;
+        let response = self.get(&path, Some(Duration::from_secs(600)))?;
         if response.status() == StatusCode::NOT_FOUND {
             return Err(ProxyError::DepotUnavailable(app_id));
         }
@@ -221,7 +221,7 @@ impl ProxyClient {
     /// emulator-template generator. The Steam Web API key lives on the proxy; when it's unset the
     /// proxy returns `[]`, so this is always a valid JSON array.
     pub fn app_schema(&self, app_id: u32) -> Result<String, ProxyError> {
-        let response = self.send(self.signed_get(&format!("/v1/app-schema/{app_id}"))?)?;
+        let response = self.send(&format!("/v1/app-schema/{app_id}"))?;
         let bytes = read_capped(response, MAXIMUM_MANIFEST_BYTES)?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
@@ -231,7 +231,7 @@ impl ProxyClient {
     /// the manifests of the builds those fixes are locked to. The proxy only lists fixes for games
     /// that run from Steam alone.
     pub fn denuvo_fixes(&self) -> Result<FixList, ProxyError> {
-        let response = self.send(self.signed_get("/v1/denuvo-fixes")?)?;
+        let response = self.send("/v1/denuvo-fixes")?;
         let bytes = read_capped(response, MAXIMUM_MANIFEST_BYTES)?;
         let list: DenuvoFixesDto = serde_json::from_slice(&bytes)?;
         let manifests = list
@@ -264,7 +264,7 @@ impl ProxyClient {
     /// second line of defence (the proxy already filters them), and apps left with no valid source
     /// are omitted, so the UI only ever offers openable links.
     pub fn repacks(&self) -> Result<Vec<RepackApp>, ProxyError> {
-        let response = self.send(self.signed_get("/v1/repacks")?)?;
+        let response = self.send("/v1/repacks")?;
         let bytes = read_capped(response, MAXIMUM_MANIFEST_BYTES)?;
         let list: RepacksDto = serde_json::from_slice(&bytes)?;
         Ok(list
@@ -295,7 +295,7 @@ impl ProxyClient {
         if !is_safe_file_name(file.file_name()) {
             return Err(ProxyError::UnsafeFileName(file.file_name().to_owned()));
         }
-        let response = self.send(self.signed_get(&file.source_url)?)?;
+        let response = self.send(&file.source_url)?;
         let bytes = read_capped(response, limit)?;
         if !matches_git_blob_sha(&bytes, &file.sha) {
             return Err(ProxyError::ContentChanged(file.file_name().to_owned()));
@@ -318,8 +318,7 @@ impl ProxyClient {
         if !is_url_safe(ticket) || !is_url_safe(state) {
             return Err(ProxyError::Signing);
         }
-        let response =
-            self.send(self.signed_get(&format!("/v1/auth/discord/redeem?ticket={ticket}&state={state}"))?)?;
+        let response = self.send(&format!("/v1/auth/discord/redeem?ticket={ticket}&state={state}"))?;
         let redeemed: RedeemDto = serde_json::from_slice(&read_capped(response, 64 * 1024)?)?;
         Ok(Session {
             token: redeemed.token,
@@ -332,7 +331,7 @@ impl ProxyClient {
     /// Whether the proxy offers or requires a Discord login, and whom the current session (if any)
     /// belongs to — `user` is `None` when no session was sent or the proxy no longer accepts it.
     pub fn login_status(&self) -> Result<LoginStatus, ProxyError> {
-        let response = self.send(self.signed_get("/v1/auth/session")?)?;
+        let response = self.send("/v1/auth/session")?;
         let status: SessionDto = serde_json::from_slice(&read_capped(response, 64 * 1024)?)?;
         Ok(LoginStatus {
             available: status.login.available,
@@ -345,11 +344,7 @@ impl ProxyClient {
     /// exact path the proxy receives, so a captured request cannot be replayed or retargeted. A
     /// signed-in session goes along as a bearer token.
     fn signed_get(&self, path: &str) -> Result<RequestBuilder, ProxyError> {
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| ProxyError::Clock)?
-            .as_secs()
-            .to_string();
+        let timestamp = proxy_now()?.to_string();
         let nonce = random_nonce();
         let signing_string = format!("GET\n{path}\n{timestamp}\n{nonce}");
         let mut mac = HmacSha256::new_from_slice(self.secret.as_bytes()).map_err(|_| ProxyError::Signing)?;
@@ -369,17 +364,37 @@ impl ProxyClient {
         })
     }
 
-    fn send(&self, request: RequestBuilder) -> Result<Response, ProxyError> {
-        let response = request.send()?;
-        Self::check_status(response)
+    /// Sends a signed GET for `path` and hands back the proxy's answer as it is. An answer that shows
+    /// this computer's clock is off corrects it (see [`CLOCK_OFFSET`]); when the request was turned
+    /// away for that, it is signed again and sent once more.
+    fn get(&self, path: &str, timeout: Option<Duration>) -> Result<Response, ProxyError> {
+        let attempt = || -> Result<Response, ProxyError> {
+            let request = self.signed_get(path)?;
+            let request = match timeout {
+                Some(timeout) => request.timeout(timeout),
+                None => request,
+            };
+            Ok(request.send()?)
+        };
+        let response = attempt()?;
+        if note_proxy_clock(&response) && response.status() == StatusCode::UNAUTHORIZED {
+            return attempt();
+        }
+        Ok(response)
+    }
+
+    /// [`Self::get`] with the status mapped onto an error.
+    fn send(&self, path: &str) -> Result<Response, ProxyError> {
+        Self::check_status(self.get(path, None)?)
     }
 
     /// Maps a proxy response's status onto a diagnosable error.
     ///
     /// `401` gets its own variant because the two realistic causes are both invisible otherwise: the
-    /// signature covers a timestamp the proxy checks against a tight window, so a system clock that
-    /// is off by more than a few minutes rejects *every* request, and a rotated `DRYDOCK_HMAC_SECRET`
-    /// looks identical. A bare "HTTP status client error (401 Unauthorized)" told the user neither.
+    /// signature covers a timestamp the proxy checks against a tight window, so a system clock the
+    /// proxy's `Date` header could not correct rejects *every* request, and a rotated
+    /// `DRYDOCK_HMAC_SECRET` looks identical. A bare "HTTP status client error (401 Unauthorized)"
+    /// told the user neither.
     fn check_status(response: Response) -> Result<Response, ProxyError> {
         match response.status() {
             StatusCode::TOO_MANY_REQUESTS => Err(ProxyError::RateLimited),
@@ -507,6 +522,87 @@ struct SessionDto {
 struct LoginOfferDto {
     available: bool,
     required: bool,
+}
+
+/// Seconds to add to this computer's clock to get the proxy's.
+///
+/// The proxy accepts a signature only within a short window around its own time, so a clock a few
+/// minutes off would have every request turned away. Each answer carries the proxy's time in its
+/// `Date` header; the difference is kept here and added to every timestamp signed after it.
+static CLOCK_OFFSET: AtomicI64 = AtomicI64::new(0);
+
+/// How far the two clocks may differ before [`CLOCK_OFFSET`] is corrected: well inside the proxy's
+/// window, and well above the second the `Date` header is rounded to plus the time an answer takes.
+const CLOCK_TOLERANCE_SECS: i64 = 15;
+
+fn local_now() -> Option<i64> {
+    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    i64::try_from(elapsed.as_secs()).ok()
+}
+
+/// The proxy's time as far as this computer can tell, Unix seconds.
+fn proxy_now() -> Result<u64, ProxyError> {
+    let local = local_now().ok_or(ProxyError::Clock)?;
+    u64::try_from(local + CLOCK_OFFSET.load(Ordering::Relaxed)).map_err(|_| ProxyError::Clock)
+}
+
+/// Takes the proxy's time from `response`'s `Date` header, and reports whether that corrected
+/// [`CLOCK_OFFSET`].
+fn note_proxy_clock(response: &Response) -> bool {
+    let Some(proxy) = response
+        .headers()
+        .get(DATE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_http_date)
+    else {
+        return false;
+    };
+    let Some(local) = local_now() else {
+        return false;
+    };
+    match corrected_offset(CLOCK_OFFSET.load(Ordering::Relaxed), proxy - local) {
+        Some(offset) => {
+            CLOCK_OFFSET.store(offset, Ordering::Relaxed);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The offset to keep once an answer showed `observed`, or `None` to keep `current`: a difference
+/// within the tolerance is the rounding of the `Date` header, not a clock that is off.
+fn corrected_offset(current: i64, observed: i64) -> Option<i64> {
+    ((observed - current).abs() > CLOCK_TOLERANCE_SECS).then_some(observed)
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Unix seconds of an HTTP date in the one form servers send (`Sun, 06 Nov 1994 08:49:37 GMT`).
+fn parse_http_date(text: &str) -> Option<i64> {
+    let mut parts = text.split_whitespace().skip(1);
+    let day: i64 = parts.next()?.parse().ok()?;
+    let month_name = parts.next()?;
+    let month = MONTHS.iter().position(|name| *name == month_name)? as i64 + 1;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let mut clock = parts.next()?.split(':').map(|part| part.parse::<i64>().ok());
+    let (hour, minute, second) = (clock.next()??, clock.next()??, clock.next()??);
+    if parts.next()? != "GMT" || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// Days from 1970-01-01 to a Gregorian date (Howard Hinnant's `days_from_civil`).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    // Months counted from March, so the leap day ends the year.
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 fn random_nonce() -> String {
@@ -669,6 +765,92 @@ pub enum ProxyError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_dates_read_as_unix_seconds() {
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784_111_777)
+        );
+        assert_eq!(
+            parse_http_date("Thu, 29 Feb 2024 00:00:00 GMT"),
+            Some(1_709_164_800)
+        );
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(
+            parse_http_date("Fri, 27 Nov 2026 23:59:59 GMT"),
+            Some(1_795_823_999)
+        );
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 CET"), None);
+        assert_eq!(parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"), None);
+        assert_eq!(parse_http_date(""), None);
+    }
+
+    #[test]
+    fn a_request_turned_away_for_the_clock_is_signed_again_with_the_proxys_time() {
+        use std::io::{BufRead, BufReader, Write};
+
+        // A proxy whose clock reads 1994: anything signed more than a minute from that is refused.
+        const PROXY_NOW: i64 = 784_111_777;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let server = std::thread::spawn(move || {
+            let mut answered = Vec::new();
+            for stream in listener.incoming().take(2) {
+                let mut stream = stream.expect("connection");
+                let mut timestamp = None;
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).expect("request line");
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("x-drydock-timestamp:") {
+                        timestamp = value.trim().parse::<i64>().ok();
+                    }
+                }
+                let fresh = timestamp.is_some_and(|signed| (signed - PROXY_NOW).abs() <= 60);
+                let (status, body) = if fresh {
+                    (
+                        "200 OK",
+                        r#"{"login":{"available":true,"required":true},"user":null}"#,
+                    )
+                } else {
+                    ("401 Unauthorized", r#"{"error":"unauthorized"}"#)
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .expect("answer");
+                answered.push(fresh);
+            }
+            answered
+        });
+
+        let client = ProxyClient {
+            client: Client::builder().build().expect("client"),
+            base_url: format!("http://127.0.0.1:{port}"),
+            secret: "test".to_owned(),
+        };
+        let status = client.login_status();
+        CLOCK_OFFSET.store(0, Ordering::Relaxed);
+        assert!(status.expect("answered after the correction").required);
+        assert_eq!(server.join().expect("server"), [false, true]);
+    }
+
+    #[test]
+    fn only_a_clock_that_is_off_moves_the_offset() {
+        // The `Date` header is rounded to the second and arrives a moment late.
+        assert_eq!(corrected_offset(0, 1), None);
+        assert_eq!(corrected_offset(0, -CLOCK_TOLERANCE_SECS), None);
+        // Five minutes behind, then the user fixed the clock.
+        assert_eq!(corrected_offset(0, 300), Some(300));
+        assert_eq!(corrected_offset(300, 299), None);
+        assert_eq!(corrected_offset(300, 0), Some(0));
+    }
 
     #[test]
     fn only_lua_looking_payloads_are_accepted() {
