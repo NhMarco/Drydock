@@ -1,6 +1,7 @@
 // Drydock proxy entry point. Wires configuration, security middleware, the gamelist cache,
 // and the routes, then starts listening. See README.md for the full request contract.
 
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import Fastify, { type FastifyServerOptions } from "fastify";
 import helmet from "@fastify/helmet";
@@ -14,26 +15,38 @@ import { MergedGamelistSource, MergedLuaSource, ProviderCooldown } from "./merge
 import type { LuaSource } from "./depotbox.js";
 import { GamelistCache } from "./gamelistCache.js";
 import { ServiceCache } from "./serviceCache.js";
-import { EmuCache } from "./emuCache.js";
 import { DenuvoFixesCache } from "./denuvoFixesCache.js";
 import { LauncherIndex, steamStoreFacts } from "./launcherCheck.js";
 import { ProviderIndex } from "./providerIndex.js";
 import { registerSourcesRoute } from "./routes/sources.js";
 import { RepacksCache } from "./repacksCache.js";
-import { attachSession, clientKey, createAuthHook } from "./auth.js";
+import { attachSession, clientKey, createAuthHook, redactAuthUrl } from "./auth.js";
 import { DiscordClient, registerDiscordAuthRoutes } from "./discordAuth.js";
 import { FileCache } from "./fileCache.js";
 import { registerHealthRoute } from "./routes/health.js";
 import { registerGamelistRoute } from "./routes/gamelist.js";
 import { registerLuaRoute } from "./routes/lua.js";
 import { registerServiceRoutes } from "./routes/service.js";
-import { registerEmuRoutes } from "./routes/emu.js";
 import { registerMagicfilesRoute } from "./routes/magicfiles.js";
 import { registerDenuvoFixesRoutes } from "./routes/denuvoFixes.js";
 import { registerRepacksRoute } from "./routes/repacks.js";
-import { registerAppInfoRoute } from "./routes/appinfo.js";
 import { registerSchemaRoute } from "./routes/schema.js";
 import { registerDepotRoutes } from "./routes/depot.js";
+
+const require = createRequire(import.meta.url);
+
+function devPrettyTransport(): FastifyServerOptions["logger"] extends infer L
+  ? L extends { transport?: infer T }
+    ? { transport: T } | Record<string, never>
+    : never
+  : never {
+  try {
+    require.resolve("pino-pretty");
+    return { transport: { target: "pino-pretty" } };
+  } catch {
+    return {};
+  }
+}
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -45,7 +58,17 @@ async function main(): Promise<void> {
     bodyLimit: 4096,
     logger: {
       level: process.env.LOG_LEVEL ?? "info",
-      ...(isProduction ? {} : { transport: { target: "pino-pretty" } }),
+      serializers: {
+        req(request) {
+          return {
+            method: request.method,
+            url: typeof request.url === "string" ? redactAuthUrl(request.url) : request.url,
+            hostname: request.hostname,
+            remoteAddress: request.ip,
+          };
+        },
+      },
+      ...(isProduction ? {} : devPrettyTransport()),
     },
   };
   const app = Fastify(options);
@@ -88,7 +111,6 @@ async function main(): Promise<void> {
   const luaSource = new MergedLuaSource(activeProviders, app.log, cooldown);
   const cache = new GamelistCache(config, gamelistSource, app.log);
   const serviceCache = new ServiceCache(config, github, app.log);
-  const emuCache = new EmuCache(config, github, app.log);
   const launcherIndex = new LauncherIndex({
     blocked: config.fixBlockedLaunchers,
     file: join(config.dataDir, "fix-launchers.json"),
@@ -99,21 +121,27 @@ async function main(): Promise<void> {
   const repacksCache = new RepacksCache(config, github, app.log);
   // Disk cache (24h) for user-facing upstream files, so each is pulled from its provider at most
   // once a day.
-  const fileCache = new FileCache(config.dataDir, config.fileCacheTtlSeconds * 1000, app.log);
+  const fileCache = new FileCache(
+    config.dataDir,
+    config.fileCacheTtlSeconds * 1000,
+    app.log,
+    config.fileCacheMaxMb * 1024 * 1024,
+  );
   const authHook = createAuthHook(config);
   // The login routes themselves: signed by the app, but it has no session yet.
   const loginAuthHook = createAuthHook(config, { allowWithoutLogin: true });
+  app.addHook("onClose", async () => {
+    authHook.stop?.();
+    loginAuthHook.stop?.();
+  });
 
   registerHealthRoute(app, cache);
   registerGamelistRoute(app, config, cache, authHook);
   registerLuaRoute(app, config, luaSource, authHook);
   registerServiceRoutes(app, github, serviceCache, authHook);
-  registerEmuRoutes(app, github, emuCache, authHook);
   registerMagicfilesRoute(app, config, github, fileCache, authHook);
   registerDenuvoFixesRoutes(app, github, denuvoFixesCache, authHook);
   registerRepacksRoute(app, repacksCache, authHook);
-  // App info comes from SteamTools alone and spends its quota, so it exists only while SteamTools is on.
-  if (config.providerSources.includes("steamtools")) registerAppInfoRoute(app, config, client, authHook);
   registerSchemaRoute(app, config, fileCache, authHook);
   registerDepotRoutes(app, { ryu, depotbox, steamtools: client, luas: luaSource }, config.providerSources, fileCache, authHook, cooldown, {
     rateMax: config.depotRateMax,
@@ -134,13 +162,31 @@ async function main(): Promise<void> {
     // alternative is a self-hoster discovering it as four endpoints mysteriously returning 404.
     app.log.warn(
       { owner: config.githubOwner, repo: config.githubRepo },
-      "GITHUB_TOKEN is unset — /v1/service/*, /v1/emu/*, /v1/denuvo-fixes*, /v1/repacks and " +
+      "GITHUB_TOKEN is unset — /v1/service/*, /v1/denuvo-fixes*, /v1/repacks and " +
         "/v1/magicfiles will fail if the payload repository is private. Everything else works.",
     );
   }
 
-  // Bring the gamelist online before we accept traffic so early clients don't all 503.
-  await cache.start();
+  let shuttingDown = false;
+  const shutdown = async (signal: string): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    app.log.info({ signal }, "Shutting down.");
+    cache.stop();
+    fileCache.stop();
+    try {
+      await app.close();
+    } catch (error) {
+      app.log.warn({ err: error }, "Error during graceful HTTP server close.");
+    }
+    process.exit(0);
+  };
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+
+  // Load any persisted gamelist snapshot so listening can begin immediately even on a cold boot;
+  // initial/periodic refreshes run in the background right after the socket starts accepting traffic.
+  await cache.loadPersisted();
   // Begin evicting expired file-cache entries. Without this the depot ZIPs and magicfiles only ever
   // accumulated — an expired entry counted as a miss but its bytes stayed on disk forever.
   fileCache.start();
@@ -148,17 +194,8 @@ async function main(): Promise<void> {
   // store page has been read, its fix is held back.
   void denuvoFixesCache.getFixes().catch((error) => app.log.warn({ err: error }, "Fix list warm-up failed."));
 
-  const shutdown = async (signal: string): Promise<void> => {
-    app.log.info({ signal }, "Shutting down.");
-    cache.stop();
-    fileCache.stop();
-    await app.close();
-    process.exit(0);
-  };
-  process.on("SIGTERM", () => void shutdown("SIGTERM"));
-  process.on("SIGINT", () => void shutdown("SIGINT"));
-
   await app.listen({ host: config.host, port: config.port });
+  cache.startBackground();
 }
 
 main().catch((error) => {

@@ -135,7 +135,9 @@ impl WriteDir {
     /// Opens a file directly inside this folder, creating it when `create` is set. `name` must be a
     /// single file name; anything else is refused.
     pub(crate) fn open(&self, name: &std::path::Path, create: bool) -> std::io::Result<std::fs::File> {
-        if name.components().count() != 1 || name.parent().is_some_and(|p| !p.as_os_str().is_empty()) {
+        let mut components = name.components();
+        if !matches!(components.next(), Some(std::path::Component::Normal(_))) || components.next().is_some()
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("{} is not a plain file name", name.display()),
@@ -194,6 +196,10 @@ impl WriteRoot {
         let relative = self.relative(target)?;
         refuse_links_below(&self.root, relative)?;
         Ok(relative)
+    }
+
+    pub(crate) fn ensure_unlinked(&self, target: &std::path::Path) -> std::io::Result<()> {
+        self.relative_unlinked(target).map(|_| ())
     }
 
     pub(crate) fn create_dir_all(&self, target: &std::path::Path) -> std::io::Result<()> {
@@ -256,10 +262,15 @@ impl WriteRoot {
             )?;
             std::io::copy(&mut std::fs::File::open(source)?, &mut output)?;
             // Preserve executable/read-only bits when replacing an existing file or restoring a backup.
-            let permissions = std::fs::metadata(target)
-                .or_else(|_| std::fs::metadata(source))?
-                .permissions();
-            output.set_permissions(cap_std::fs::Permissions::from_std(permissions))?;
+            let permissions = self
+                .dir
+                .metadata(relative)
+                .map(|meta| meta.permissions())
+                .or_else(|_| {
+                    std::fs::metadata(source)
+                        .map(|meta| cap_std::fs::Permissions::from_std(meta.permissions()))
+                })?;
+            output.set_permissions(permissions)?;
             output.sync_all()?;
             drop(output);
             self.rename_at(temporary, relative)
@@ -366,6 +377,46 @@ pub fn capacity_hint(declared_size: u64) -> usize {
     /// 64 MiB covers every entry Drydock legitimately reads (the largest is a ~20 MB steamclient DLL).
     const MAXIMUM_HINT: u64 = 64 * 1024 * 1024;
     usize::try_from(declared_size.min(MAXIMUM_HINT)).unwrap_or(0)
+}
+
+/// Atomically replaces `path` with `bytes` using a unique temporary file in the same folder.
+pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_impl(path, bytes, false)
+}
+
+/// Atomically writes a secret file (with restrictive `0o600` permissions on Unix before persisting).
+pub(crate) fn write_secret_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_impl(path, bytes, true)
+}
+
+fn write_atomic_impl(path: &std::path::Path, bytes: &[u8], secret: bool) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target path has no parent directory",
+        )
+    })?;
+    let dir = if parent.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        std::fs::create_dir_all(parent)?;
+        parent
+    };
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    #[cfg(unix)]
+    if secret {
+        use std::os::unix::fs::PermissionsExt as _;
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = secret;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 /// Creates `link` as a link to the folder `target`: a junction on Windows, which unlike a symlink
@@ -546,6 +597,17 @@ mod tests {
                 "{hostile} escaped to {}",
                 joined.display()
             );
+        }
+    }
+
+    #[test]
+    fn write_dir_open_rejects_dot_dotdot_and_root() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let scope = WriteRoot::new(root.path()).expect("root");
+        let dir = scope.open_dir(root.path()).expect("open_dir");
+        for bad in ["..", ".", "/", "a/b"] {
+            let err = dir.open(std::path::Path::new(bad), false).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{bad}");
         }
     }
 }

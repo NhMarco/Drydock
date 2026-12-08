@@ -30,8 +30,7 @@ pub struct SearchQuery {
     /// The same without spaces, so `fc27` finds `FC™ 27`.
     compact: Vec<char>,
     compact_skip: Vec<usize>,
-    /// The two needles as text, for a [`SearchIndex`].
-    needle_text: String,
+    /// The compact needle as text, for a [`SearchIndex`].
     compact_text: String,
 }
 
@@ -44,7 +43,6 @@ impl SearchQuery {
             raw: text.trim().to_lowercase(),
             needle_skip: skip_table(&needle),
             compact_skip: skip_table(&compact),
-            needle_text: needle.iter().collect(),
             compact_text: compact.iter().collect(),
             needle,
             compact,
@@ -101,7 +99,6 @@ impl SearchQuery {
 /// save for a query of nothing but marks and punctuation, which has no plain form and finds nothing.
 #[derive(Clone, Debug, Default)]
 pub struct SearchIndex {
-    plain: Lines,
     compact: Lines,
     ids: Lines,
 }
@@ -114,10 +111,23 @@ struct Lines {
 }
 
 impl Lines {
+    fn with_capacity(lines: usize, bytes: usize) -> Self {
+        Self {
+            text: String::with_capacity(bytes),
+            starts: Vec::with_capacity(lines),
+        }
+    }
+
     fn push(&mut self, line: impl Iterator<Item = char>) {
         self.starts.push(self.text.len());
         self.text.extend(line);
         self.text.push('\n');
+    }
+
+    fn push_id(&mut self, id: u32) {
+        use std::fmt::Write as _;
+        self.starts.push(self.text.len());
+        let _ = writeln!(self.text, "{id}");
     }
 
     /// Marks the lines `needle` occurs in. A needle never holds a line break, so a hit never spans
@@ -130,10 +140,10 @@ impl Lines {
         let mut line = 0;
         while let Some(offset) = self.text[from..].find(needle) {
             let at = from + offset;
-            // Hits come in order, so the line only ever moves forwards.
-            while line + 1 < self.starts.len() && self.starts[line + 1] <= at {
-                line += 1;
-            }
+            // Hits arrive in ascending byte order, so binary search on the remaining lines.
+            line += self.starts[line..]
+                .partition_point(|&start| start <= at)
+                .saturating_sub(1);
             found[line] = true;
             match self.starts.get(line + 1) {
                 Some(next) => from = *next,
@@ -146,19 +156,21 @@ impl Lines {
 impl SearchIndex {
     /// Indexes titles with their App IDs, in the order they will be looked up by.
     pub fn new<'a>(apps: impl IntoIterator<Item = (&'a str, u32)>) -> Self {
-        let mut index = Self::default();
-        for (name, app_id) in apps {
-            index.plain.push(Normalized::new(name));
-            index.compact.push(Normalized::new(name).filter(|c| *c != ' '));
-            index.ids.push(app_id.to_string().chars());
+        let iter = apps.into_iter();
+        let hint = iter.size_hint().0;
+        let mut compact = Lines::with_capacity(hint, hint.saturating_mul(24));
+        let mut ids = Lines::with_capacity(hint, hint.saturating_mul(8));
+        for (name, app_id) in iter {
+            compact.push(Normalized::new(name).filter(|c| *c != ' '));
+            ids.push_id(app_id);
         }
-        index
+        Self { compact, ids }
     }
 
     /// How many titles are indexed.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.plain.starts.len()
+        self.compact.starts.len()
     }
 
     #[must_use]
@@ -174,7 +186,6 @@ impl SearchIndex {
             return (0..self.len()).collect();
         }
         let mut found = vec![false; self.len()];
-        self.plain.mark(&query.needle_text, &mut found);
         self.compact.mark(&query.compact_text, &mut found);
         // App IDs are digits only, so anything else typed cannot be one.
         if query.raw.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -470,5 +481,17 @@ mod index_tests {
         assert_eq!(index.search(&SearchQuery::new("  ")).len(), TITLES.len());
         assert_eq!(index.len(), TITLES.len());
         assert!(SearchIndex::default().search(&SearchQuery::new("a")).is_empty());
+    }
+
+    #[test]
+    fn binary_search_marks_correct_lines_across_large_index() {
+        let count = 2000usize;
+        let items: Vec<(String, u32)> = (0..count)
+            .map(|i| (format!("Sample Title Number {i}"), 100_000 + i as u32))
+            .collect();
+        let index = SearchIndex::new(items.iter().map(|(s, id)| (s.as_str(), *id)));
+        assert_eq!(index.search(&SearchQuery::new("number1999")), vec![1999]);
+        assert_eq!(index.search(&SearchQuery::new("100500")), vec![500]);
+        assert_eq!(index.search(&SearchQuery::new("number 0")), vec![0]);
     }
 }

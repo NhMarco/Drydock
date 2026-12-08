@@ -6,17 +6,46 @@
 //! security software stops a program from starting PowerShell. Elsewhere `open` does the work.
 
 use std::io;
+use std::path::Path;
 
 /// Opens `uri` with the program the system has for it. The caller decides which schemes it allows.
 #[cfg(windows)]
 pub(crate) fn open_uri(uri: &str) -> io::Result<()> {
+    let wide: Vec<u16> = uri.encode_utf16().chain(Some(0)).collect();
+    shell_execute_wide(wide)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn open_uri(uri: &str) -> io::Result<()> {
+    open::that(uri)
+}
+
+/// Opens an existing directory in the platform file manager. Refuses missing paths and regular
+/// files so untrusted file paths or executables are never launched directly.
+pub fn open_directory(path: &Path) -> io::Result<()> {
+    if !path.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "folder does not exist"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        shell_execute_wide(wide)
+    }
+    #[cfg(not(windows))]
+    {
+        open::that(path)
+    }
+}
+
+#[cfg(windows)]
+fn shell_execute_wide(target: Vec<u16>) -> io::Result<()> {
     use windows_sys::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
     };
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    let uri: Vec<u16> = uri.encode_utf16().chain(Some(0)).collect();
     // A link handler may be a COM component (packaged apps register theirs that way), so the shell
     // wants COM set up, single-threaded, on the calling thread. A thread of its own leaves the
     // caller's COM state alone: the UI thread already has OLE for drag and drop.
@@ -27,12 +56,12 @@ pub(crate) fn open_uri(uri: &str) -> io::Result<()> {
                 (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
             )
         };
-        // No verb: the handler's default action, which is "open" for a link.
+        // No verb: the handler's default action, which is "open" for a link or folder.
         let code = unsafe {
             ShellExecuteW(
                 std::ptr::null_mut(),
                 std::ptr::null(),
-                uri.as_ptr(),
+                target.as_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
                 SW_SHOWNORMAL,
@@ -50,11 +79,6 @@ pub(crate) fn open_uri(uri: &str) -> io::Result<()> {
     } else {
         Err(shell_execute_error(code))
     }
-}
-
-#[cfg(not(windows))]
-pub(crate) fn open_uri(uri: &str) -> io::Result<()> {
-    open::that(uri)
 }
 
 /// What a `ShellExecuteW` result of 32 or less means (its documented error values).
@@ -85,5 +109,18 @@ mod tests {
         assert!(shell_execute_error(28).to_string().contains("did not start"));
         assert_eq!(shell_execute_error(0).kind(), io::ErrorKind::OutOfMemory);
         assert_eq!(shell_execute_error(5).raw_os_error(), Some(5));
+    }
+
+    #[test]
+    fn open_directory_refuses_files_and_missing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("example.exe");
+        std::fs::write(&file, b"not a directory").unwrap();
+
+        let err_file = open_directory(&file).unwrap_err();
+        assert_eq!(err_file.kind(), io::ErrorKind::NotFound);
+
+        let err_missing = open_directory(&dir.path().join("does-not-exist")).unwrap_err();
+        assert_eq!(err_missing.kind(), io::ErrorKind::NotFound);
     }
 }

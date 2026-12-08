@@ -7,6 +7,21 @@ import type { Config } from "../config.js";
 import type { GamelistCache } from "../gamelistCache.js";
 import type { preHandlerHookHandler } from "fastify";
 
+function stripWeakPrefix(tag: string): string {
+  const trimmed = tag.trim();
+  return trimmed.startsWith("W/") || trimmed.startsWith("w/") ? trimmed.slice(2).trim() : trimmed;
+}
+
+export function matchesIfNoneMatch(header: string | string[] | undefined, etag: string): boolean {
+  if (!header) return false;
+  const raw = Array.isArray(header) ? header.join(",") : header;
+  const target = stripWeakPrefix(etag);
+  return raw.split(",").some((part) => {
+    const candidate = part.trim();
+    return candidate === "*" || stripWeakPrefix(candidate) === target;
+  });
+}
+
 export function registerGamelistRoute(
   app: FastifyInstance,
   config: Config,
@@ -32,12 +47,12 @@ export function registerGamelistRoute(
         return reply.code(503).header("Retry-After", "30").send({ error: "gamelist_unavailable" });
       }
 
-      const ifNoneMatch = req.headers["if-none-match"];
-      if (ifNoneMatch && ifNoneMatch === snapshot.etag) {
+      if (matchesIfNoneMatch(req.headers["if-none-match"], snapshot.etag)) {
         return reply
           .code(304)
           .header("ETag", snapshot.etag)
-          .header("Cache-Control", "public, max-age=300")
+          .header("Cache-Control", "private, max-age=300")
+          .header("Vary", "Accept-Encoding")
           .send();
       }
 
@@ -46,7 +61,8 @@ export function registerGamelistRoute(
         .header("Content-Type", "application/json; charset=utf-8")
         .header("Content-Encoding", "gzip")
         .header("ETag", snapshot.etag)
-        .header("Cache-Control", "public, max-age=300")
+        .header("Cache-Control", "private, max-age=300")
+        .header("Vary", "Accept-Encoding")
         .header("X-Gamelist-Count", String(snapshot.count))
         .header("X-Gamelist-Updated", String(snapshot.updatedAt))
         .send(snapshot.gzipBody);

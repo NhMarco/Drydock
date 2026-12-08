@@ -348,7 +348,7 @@ pub struct CloudRedirect {
 impl CloudRedirect {
     pub fn new() -> Result<Self, CloudError> {
         let client = Client::builder()
-            .user_agent(concat!("Drydock/", env!("CARGO_PKG_VERSION")))
+            .user_agent(crate::version::user_agent())
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(120))
             .build()?;
@@ -700,7 +700,7 @@ fn exchange_code(
     verifier: &str,
 ) -> Result<OAuthTokens, CloudError> {
     let http = Client::builder()
-        .user_agent(concat!("Drydock/", env!("CARGO_PKG_VERSION")))
+        .user_agent(crate::version::user_agent())
         .timeout(Duration::from_secs(30))
         .build()?;
     let mut form = vec![

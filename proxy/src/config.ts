@@ -15,11 +15,16 @@ function optional(name: string, fallback: string): string {
   return value && value.length > 0 ? value : fallback;
 }
 
-function integer(name: string, fallback: number): number {
+const PLACEHOLDER_PATTERN = /^(your_|replace_with|stpriv_your|github_pat_your)/i;
+
+function integer(name: string, fallback: number, min = 0, max = Number.MAX_SAFE_INTEGER): number {
   const raw = process.env[name]?.trim();
   if (!raw) return fallback;
+  if (!/^\d+$/.test(raw)) throw new Error(`Invalid integer for ${name}: ${raw}`);
   const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed) || parsed < 0) throw new Error(`Invalid integer for ${name}: ${raw}`);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+    throw new Error(`Invalid integer for ${name}: ${raw}`);
+  }
   return parsed;
 }
 
@@ -84,6 +89,9 @@ function secretList(name: string): string[] {
     .map((value) => value.trim())
     .filter((value) => value.length > 0);
   if (secrets.length === 0) throw new Error(`No usable secrets found in ${name}`);
+  if (secrets.some((secret) => PLACEHOLDER_PATTERN.test(secret))) {
+    throw new Error(`${name} still holds the placeholder from .env.example`);
+  }
   return secrets;
 }
 
@@ -121,9 +129,10 @@ export interface Config {
   // DepotBox generates a Lua on demand, which can take minutes. The Drydock client waits 180 s for a
   // whole Lua request, so this plus the other providers' timeouts has to stay below that.
   depotboxLuaTimeoutMs: number;
-  // How long user-facing upstream files (depot packages, magicfiles, emu binaries) are cached on
-  // disk before being refetched, to reduce load on the upstream providers.
+  // How long user-facing upstream files (depot packages, fix archives, magicfiles, schemas) are
+  // cached on disk before being refetched, to reduce load on the upstream providers.
   fileCacheTtlSeconds: number;
+  fileCacheMaxMb: number;
 
   // DepotBox is the upstream for the gamelist, per-app Lua, game fixes, and the depot package
   // (manifests + key) that Drydock' native depot download uses.
@@ -158,9 +167,6 @@ export interface Config {
   steamStoreBase: string;
   // Repo directory of the per-app Ubisoft "magicfiles" (`{appid}.zip`), relayed to the client.
   magicfilesDirectory: string;
-  // Flat repo directory of the emulator DLLs the cracker deploys into a game folder.
-  emuDirectory: string;
-  emuListingTtlSeconds: number;
   // Repo file listing per-app repacks (`{ "<appid>": [{ repacker, link }] }`) the proxy relays.
   repacksPath: string;
   repacksTtlSeconds: number;
@@ -171,7 +177,6 @@ export interface Config {
   gamelistRefreshMinutes: number;
   filterNsfw: boolean;
   luaCacheTtlSeconds: number;
-  appInfoCacheTtlSeconds: number;
 
   // Flat repo directory of the Steam Service (OST) payload the proxy relays to clients.
   serviceDirectory: string;
@@ -203,11 +208,15 @@ export function loadConfig(): Config {
     if (!activeProvider(provider)) return optional(name, "");
     const value = required(name);
     // A value copied unchanged from .env.example would otherwise only fail on the first request.
-    if (/^(your_|replace_with|stpriv_your|github_pat_your)/i.test(value)) {
+    if (PLACEHOLDER_PATTERN.test(value)) {
       throw new Error(`${name} still holds the placeholder from .env.example`);
     }
     return value;
   };
+  const githubToken = optional("GITHUB_TOKEN", "");
+  if (githubToken && PLACEHOLDER_PATTERN.test(githubToken)) {
+    throw new Error("GITHUB_TOKEN still holds the placeholder from .env.example");
+  }
 
   const discordClientId = optional("DISCORD_CLIENT_ID", "");
   const discordClientSecret = optional("DISCORD_CLIENT_SECRET", "");
@@ -228,7 +237,7 @@ export function loadConfig(): Config {
 
   return {
     host: optional("HOST", "0.0.0.0"),
-    port: integer("PORT", 8080),
+    port: integer("PORT", 8080, 1, 65535),
     trustProxy: trustProxySetting("TRUST_PROXY", "loopback,linklocal,uniquelocal"),
     requireAuth,
 
@@ -237,18 +246,19 @@ export function loadConfig(): Config {
     discordRedirectUri,
     discordApiBase: optional("DISCORD_API_BASE", "https://discord.com/api").replace(/\/+$/, ""),
     sessionSecrets,
-    sessionTtlDays: Math.max(integer("SESSION_TTL_DAYS", 7), 1),
+    sessionTtlDays: Math.max(integer("SESSION_TTL_DAYS", 7, 1), 1),
     requireLogin,
     bannedDiscordIds: new Set(list("BANNED_DISCORD_IDS")),
 
     upstreamBase: optional("STEAMTOOLS_API_BASE", "https://api.steamtools.app").replace(/\/+$/, ""),
     upstreamApiKey: credential("STEAMTOOLS_API_KEY", "steamtools"),
     steamWebApiKey: optional("STEAM_WEB_API_KEY", ""),
-    upstreamTimeoutMs: integer("UPSTREAM_TIMEOUT_MS", 30_000),
-    gamelistTimeoutMs: integer("GAMELIST_TIMEOUT_MS", 120_000),
-    depotPackageTimeoutMs: integer("DEPOT_PACKAGE_TIMEOUT_MS", 300_000),
-    depotboxLuaTimeoutMs: integer("DEPOTBOX_LUA_TIMEOUT_MS", 90_000),
-    fileCacheTtlSeconds: integer("FILE_CACHE_TTL_SECONDS", 86_400),
+    upstreamTimeoutMs: integer("UPSTREAM_TIMEOUT_MS", 30_000, 1),
+    gamelistTimeoutMs: integer("GAMELIST_TIMEOUT_MS", 120_000, 1),
+    depotPackageTimeoutMs: integer("DEPOT_PACKAGE_TIMEOUT_MS", 300_000, 1),
+    depotboxLuaTimeoutMs: integer("DEPOTBOX_LUA_TIMEOUT_MS", 90_000, 1),
+    fileCacheTtlSeconds: integer("FILE_CACHE_TTL_SECONDS", 86_400, 0),
+    fileCacheMaxMb: integer("FILE_CACHE_MAX_MB", 2048, 0),
 
     depotboxBase: optional("DEPOTBOX_BASE", "https://depotbox.lol").replace(/\/+$/, ""),
     depotboxApiKey: credential("DEPOTBOX_API_KEY", "depotbox"),
@@ -264,36 +274,33 @@ export function loadConfig(): Config {
     githubOwner: optional("GITHUB_OWNER", "NhMarco"),
     githubRepo: optional("GITHUB_REPO", "MFB"),
     githubBranch: optional("GITHUB_BRANCH", "main"),
-    githubToken: optional("GITHUB_TOKEN", ""),
+    githubToken,
     fixDirectory: optional("FIX_DIRECTORY", "Files/fix").replace(/^\/+|\/+$/g, ""),
-    fixesManifestTtlSeconds: integer("FIXES_MANIFEST_TTL_SECONDS", 300),
+    fixesManifestTtlSeconds: integer("FIXES_MANIFEST_TTL_SECONDS", 300, 0),
     fixBlockedLaunchers: parseBlockedLaunchers(process.env.FIX_BLOCKED_LAUNCHERS),
     steamStoreBase: optional("STEAM_STORE_BASE", "https://store.steampowered.com").replace(/\/+$/, ""),
     magicfilesDirectory: optional("MAGICFILES_DIRECTORY", "Files/magicfiles").replace(/^\/+|\/+$/g, ""),
-    emuDirectory: optional("EMU_DIRECTORY", "Files/dlls").replace(/^\/+|\/+$/g, ""),
-    emuListingTtlSeconds: integer("EMU_LISTING_TTL_SECONDS", 300),
     repacksPath: optional("REPACKS_PATH", "Files/repacks.json").replace(/^\/+/, ""),
-    repacksTtlSeconds: integer("REPACKS_TTL_SECONDS", 300),
+    repacksTtlSeconds: integer("REPACKS_TTL_SECONDS", 300, 0),
 
     // Auth is only truly optional when explicitly disabled (local testing).
     hmacSecrets: requireAuth ? secretList("DRYDOCK_HMAC_SECRET") : [],
-    hmacWindowSeconds: integer("HMAC_WINDOW_SECONDS", 300),
+    hmacWindowSeconds: integer("HMAC_WINDOW_SECONDS", 300, 1),
 
-    gamelistRefreshMinutes: integer("GAMELIST_REFRESH_MINUTES", 60),
+    gamelistRefreshMinutes: integer("GAMELIST_REFRESH_MINUTES", 60, 1),
     filterNsfw: boolean("FILTER_NSFW", false),
-    luaCacheTtlSeconds: integer("LUA_CACHE_TTL_SECONDS", 900),
-    appInfoCacheTtlSeconds: integer("APP_INFO_CACHE_TTL_SECONDS", 86_400),
+    luaCacheTtlSeconds: integer("LUA_CACHE_TTL_SECONDS", 900, 0),
 
     serviceDirectory: optional("SERVICE_DIRECTORY", "Files/OST").replace(/^\/+|\/+$/g, ""),
     serviceVersionPath: optional("SERVICE_VERSION_PATH", "Files/OST/version.json").replace(/^\/+/, ""),
-    serviceManifestTtlSeconds: integer("SERVICE_MANIFEST_TTL_SECONDS", 300),
+    serviceManifestTtlSeconds: integer("SERVICE_MANIFEST_TTL_SECONDS", 300, 0),
 
-    luaRateWindowSeconds: integer("LUA_RATE_WINDOW_SECONDS", 60),
-    luaRateMax: integer("LUA_RATE_MAX", 30),
-    globalRateWindowSeconds: integer("GLOBAL_RATE_WINDOW_SECONDS", 60),
-    globalRateMax: integer("GLOBAL_RATE_MAX", 120),
-    depotRateWindowSeconds: integer("DEPOT_RATE_WINDOW_SECONDS", 60),
-    depotRateMax: integer("DEPOT_RATE_MAX", 20),
+    luaRateWindowSeconds: integer("LUA_RATE_WINDOW_SECONDS", 60, 1),
+    luaRateMax: integer("LUA_RATE_MAX", 30, 1),
+    globalRateWindowSeconds: integer("GLOBAL_RATE_WINDOW_SECONDS", 60, 1),
+    globalRateMax: integer("GLOBAL_RATE_MAX", 120, 1),
+    depotRateWindowSeconds: integer("DEPOT_RATE_WINDOW_SECONDS", 60, 1),
+    depotRateMax: integer("DEPOT_RATE_MAX", 20, 1),
 
     dataDir: resolve(optional("DATA_DIR", "./data")),
   };

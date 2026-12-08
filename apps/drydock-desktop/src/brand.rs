@@ -206,12 +206,20 @@ mod tests {
                 palette.background,
                 palette.surface,
                 palette.surface_raised,
+                palette.surface_sunken,
+                palette.input,
                 palette.chrome,
             ] {
                 assert!(contrast(palette.text, ground) >= 7.0, "{}: text", brand.name);
             }
             // Secondary text lives on the page, on panels and in the bars: full AA there.
-            for ground in [palette.background, palette.surface, palette.chrome] {
+            for ground in [
+                palette.background,
+                palette.surface,
+                palette.surface_sunken,
+                palette.input,
+                palette.chrome,
+            ] {
                 assert!(contrast(palette.muted, ground) >= 4.5, "{}: muted", brand.name);
             }
             // A raised surface is a hovered row; the muted text on it is the same text the row
@@ -222,7 +230,7 @@ mod tests {
                 brand.name
             );
             assert!(
-                contrast(palette.accent, palette.background) >= 3.0,
+                contrast(palette.accent, palette.background) >= 4.5,
                 "{}: accent",
                 brand.name
             );
@@ -234,6 +242,16 @@ mod tests {
             assert!(
                 contrast(palette.on_success, palette.success) >= 4.5,
                 "{}: on success",
+                brand.name
+            );
+            assert!(
+                contrast(palette.warning, palette.surface) >= 4.5,
+                "{}: warning",
+                brand.name
+            );
+            assert!(
+                contrast(palette.danger, palette.surface) >= 3.0,
+                "{}: danger",
                 brand.name
             );
         }

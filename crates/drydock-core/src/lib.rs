@@ -52,9 +52,7 @@ pub use activation::{ActivationError, ActivationRequestService, VerifiedEntitlem
 pub use administrator::{ElevationError, ensure_elevated};
 pub use app_payloads::{AppPayloadStore, StoredPayload};
 pub use brand::{PRODUCT, Product};
-pub use catalog::{
-    AppCatalog, CatalogApp, CatalogError, RemoteCatalogClient, load_catalog_apps, save_catalog_apps,
-};
+pub use catalog::{AppCatalog, CatalogApp, CatalogError, load_catalog_apps, save_catalog_apps};
 pub use cloud::{
     CloudError, CloudProvider, CloudRedirect, CloudSettings, DllStatus, DownloadedDll, S3Credentials,
 };
@@ -93,9 +91,10 @@ pub use mfb::{
 };
 pub use models::{AddedAppState, AppInfo, SteamManifest, UnlockSource};
 pub use open_steam_tool::{OpenSteamTool, OstError};
+pub use opener::open_directory;
 pub use own_unlock::{OwnUnlock, OwnUnlockError, read_own_unlock};
 pub use paths::PortablePaths;
-pub use proxy::{LoginStatus, ProxyClient, ProxyError, hmac_secret, proxy_base_url};
+pub use proxy::{LoginStatus, ProxyClient, ProxyError, hmac_secret, proxy_base_url, proxy_clock_now};
 pub use repacks::{LinkError, RepackApp, RepackSource, is_http_url, open_link};
 pub use safe_path::{is_safe_path_segment, join_within, safe_segments};
 pub use search::{SearchIndex, SearchQuery, normalize as normalize_search};

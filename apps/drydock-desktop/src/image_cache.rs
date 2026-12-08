@@ -361,14 +361,16 @@ impl BytesLoader for DiskImageCache {
             _ => {}
         }
 
-        // Not resident: serve from disk instantly if we cached it before, else fetch.
+        drop(state);
+
+        // Not resident: check disk outside the mutex so filesystem I/O never stalls other lookups.
         let path = self.path_for(uri);
         if let Ok(bytes) = std::fs::read(&path)
             && !bytes.is_empty()
             && bytes.len() <= MAXIMUM_IMAGE_BYTES
         {
             let shared: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
-            state.insert_ready(uri.to_owned(), shared.clone());
+            self.state().insert_ready(uri.to_owned(), shared.clone());
             return Ok(BytesPoll::Ready {
                 size: None,
                 bytes: Bytes::Shared(shared),
@@ -376,6 +378,21 @@ impl BytesLoader for DiskImageCache {
             });
         }
 
+        let mut state = self.state();
+        if let Some(bytes) = state.touch(uri) {
+            return Ok(BytesPoll::Ready {
+                size: None,
+                bytes: Bytes::Shared(bytes),
+                mime: None,
+            });
+        }
+        match state.entries.get(uri) {
+            Some(Entry::Pending) => return Ok(BytesPoll::Pending { size: None }),
+            Some(Entry::Failed { at }) if at.elapsed() < FAILURE_RETRY => {
+                return Err(LoadError::Loading("image download failed".to_owned()));
+            }
+            _ => {}
+        }
         state.entries.insert(uri.to_owned(), Entry::Pending);
         drop(state);
 
@@ -383,25 +400,28 @@ impl BytesLoader for DiskImageCache {
         let ctx = ctx.clone();
         let uri_key = uri.to_owned();
         ehttp::fetch(ehttp::Request::get(uri), move |result| {
-            let mut state = shared_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match result {
+            let valid_bytes = match result {
                 Ok(response)
                     if response.ok
                         && may_be_image(response.content_type())
                         && !response.bytes.is_empty()
                         && response.bytes.len() <= MAXIMUM_IMAGE_BYTES =>
                 {
-                    // Best-effort disk cache; a write failure just means it reloads next time.
+                    // Persist outside the mutex so disk writes never block concurrent UI reads.
                     let _ = write_atomically(&path, &response.bytes);
-                    state.insert_ready(uri_key, Arc::from(response.bytes.into_boxed_slice()));
+                    Some(response.bytes)
                 }
-                _ => {
-                    state
-                        .entries
-                        .insert(uri_key, Entry::Failed { at: Instant::now() });
-                }
+                _ => None,
+            };
+            let mut state = shared_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(bytes) = valid_bytes {
+                state.insert_ready(uri_key, Arc::from(bytes.into_boxed_slice()));
+            } else {
+                state
+                    .entries
+                    .insert(uri_key, Entry::Failed { at: Instant::now() });
             }
             drop(state);
             ctx.request_repaint();
@@ -437,6 +457,9 @@ fn may_be_image(content_type: Option<&str>) -> bool {
 /// image behind for later launches to serve. Leftover temporary files age out like any other entry.
 fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let serial = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temporary = path.with_extension(format!("{}-{serial}.tmp", std::process::id()));
     let result = std::fs::write(&temporary, bytes).and_then(|()| std::fs::rename(&temporary, path));
@@ -643,6 +666,16 @@ mod tests {
         std::fs::write(&fresh, b"x").unwrap();
         assert_eq!(DiskImageCache::sweep(dir.path()), 0);
         assert!(fresh.is_file(), "a fresh entry must survive the sweep");
+    }
+
+    #[test]
+    fn write_atomically_recreates_missing_cache_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("images");
+        let file = cache_dir.join("sample.img");
+        assert!(!cache_dir.exists());
+        write_atomically(&file, b"png-bytes").expect("write recreates parent dir");
+        assert_eq!(std::fs::read(&file).unwrap(), b"png-bytes");
     }
 
     #[test]

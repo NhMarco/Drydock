@@ -33,6 +33,7 @@ const SWEEP_GRACE_FACTOR = 2;
 
 // How often the background sweep runs once started.
 const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
+const DEFAULT_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 
 export class FileCache {
   private readonly dir: string;
@@ -52,6 +53,7 @@ export class FileCache {
     dataDir: string,
     private readonly ttlMs: number,
     private readonly log: FastifyBaseLogger,
+    private readonly maxBytes = DEFAULT_MAX_BYTES,
   ) {
     this.dir = join(dataDir, "filecache");
   }
@@ -80,27 +82,54 @@ export class FileCache {
     this.sweepTimer = null;
   }
 
-  /** Deletes entries whose metadata says they expired more than the grace period ago. */
+  /** Deletes expired entries, orphaned files without metadata, and oldest entries past maxBytes. */
   async sweep(): Promise<{ removed: number; freedBytes: number }> {
-    if (this.ttlMs <= 0) return { removed: 0, freedBytes: 0 };
     let removed = 0;
     let freedBytes = 0;
-    const cutoff = Date.now() - this.ttlMs * SWEEP_GRACE_FACTOR;
+    const cutoff = this.ttlMs <= 0 ? Number.POSITIVE_INFINITY : Date.now() - this.ttlMs * SWEEP_GRACE_FACTOR;
     let names: string[];
     try {
       names = await readdir(this.dir);
     } catch {
       return { removed: 0, freedBytes: 0 }; // nothing cached yet
     }
+    const surviving: { data: string; meta: string; size: number; storedAt: number }[] = [];
     for (const name of names) {
-      if (!name.endsWith(".json")) continue; // data files are handled via their sidecar
-      // One entry at a time under the publish lock: a `put` cannot rename a fresh pair into place
-      // between reading this sidecar and deleting it, and a publish waits for one entry rather than
-      // for the whole sweep.
-      const freed = await this.exclusive(() => this.sweepEntry(join(this.dir, name), cutoff));
-      if (freed === null) continue;
-      removed += 1;
-      freedBytes += freed;
+      if (!name.endsWith(".json")) continue; // data files are handled via their sidecar below
+      const metaPath = join(this.dir, name);
+      const outcome = await this.exclusive(() => this.sweepEntry(metaPath, cutoff));
+      if (outcome.removed) {
+        removed += 1;
+        freedBytes += outcome.freedBytes;
+      } else if (outcome.entry) {
+        surviving.push(outcome.entry);
+      }
+    }
+    const metaSet = new Set(names.filter((name) => name.endsWith(".json")));
+    for (const name of names) {
+      if (name.endsWith(".json") || name.endsWith(".tmp")) continue;
+      if (metaSet.has(`${name}.json`)) continue;
+      const dataPath = join(this.dir, name);
+      const orphanFreed = await this.exclusive(() => this.removeOrphanData(dataPath, `${dataPath}.json`));
+      if (orphanFreed !== null) {
+        removed += 1;
+        freedBytes += orphanFreed;
+      }
+    }
+    if (this.maxBytes > 0) {
+      let totalBytes = surviving.reduce((sum, entry) => sum + entry.size, 0);
+      if (totalBytes > this.maxBytes) {
+        surviving.sort((a, b) => a.storedAt - b.storedAt);
+        for (const candidate of surviving) {
+          if (totalBytes <= this.maxBytes) break;
+          const evicted = await this.exclusive(() => this.evictIfUnchanged(candidate));
+          if (evicted !== null) {
+            totalBytes -= candidate.size;
+            removed += 1;
+            freedBytes += evicted;
+          }
+        }
+      }
     }
     // Orphaned temp files from a crashed write.
     for (const name of names) {
@@ -109,25 +138,65 @@ export class FileCache {
       if (!this.activeTemps.has(path)) await rm(path, { force: true }).catch(() => {});
     }
     if (removed > 0) {
-      this.log.info({ removed, freedBytes }, "File cache sweep removed expired entries.");
+      this.log.info({ removed, freedBytes }, "File cache sweep removed entries.");
     }
     return { removed, freedBytes };
   }
 
-  /** Deletes one entry if it expired before `cutoff`, returning the bytes freed, or `null` if not. */
-  private async sweepEntry(meta: string, cutoff: number): Promise<number | null> {
+  /** Evaluates one entry against `cutoff`: removes it if expired/unreadable, or returns its metadata. */
+  private async sweepEntry(
+    meta: string,
+    cutoff: number,
+  ): Promise<{
+    removed: boolean;
+    freedBytes: number;
+    entry?: { data: string; meta: string; size: number; storedAt: number };
+  }> {
     const data = meta.slice(0, -".json".length);
     try {
       const parsed = JSON.parse(await readFile(meta, "utf8")) as Meta;
-      if (Number.isFinite(parsed.storedAt) && parsed.storedAt > cutoff) return null;
+      const size = Number.isFinite(parsed.size) && parsed.size >= 0 ? parsed.size : 0;
+      if (Number.isFinite(parsed.storedAt) && parsed.storedAt > cutoff) {
+        return { removed: false, freedBytes: 0, entry: { data, meta, size, storedAt: parsed.storedAt } };
+      }
       await rm(data, { force: true });
       await rm(meta, { force: true });
-      return Number.isFinite(parsed.size) ? parsed.size : 0;
+      return { removed: true, freedBytes: size };
     } catch {
       // Unreadable sidecar: drop both halves, the entry is unusable anyway.
       await rm(data, { force: true }).catch(() => {});
       await rm(meta, { force: true }).catch(() => {});
-      return 0;
+      return { removed: true, freedBytes: 0 };
+    }
+  }
+
+  private async removeOrphanData(data: string, meta: string): Promise<number | null> {
+    try {
+      await stat(meta);
+      return null; // Sidecar exists now.
+    } catch {
+      const size = await stat(data)
+        .then((info) => info.size)
+        .catch(() => 0);
+      await rm(data, { force: true }).catch(() => {});
+      return size;
+    }
+  }
+
+  private async evictIfUnchanged(candidate: {
+    data: string;
+    meta: string;
+    size: number;
+    storedAt: number;
+  }): Promise<number | null> {
+    try {
+      const current = JSON.parse(await readFile(candidate.meta, "utf8")) as Meta;
+      if (current.storedAt !== candidate.storedAt) return null;
+      await rm(candidate.data, { force: true });
+      await rm(candidate.meta, { force: true });
+      return candidate.size;
+    } catch {
+      return null;
     }
   }
 
@@ -174,13 +243,33 @@ export class FileCache {
     const temporaryMeta = `${temporary}.meta.tmp`;
     this.activeTemps.add(temporary);
     this.activeTemps.add(temporaryMeta);
+    let tempOwnedByStream = false;
     try {
       await pipeline(source, createWriteStream(temporary));
       const info = await stat(temporary);
+      const storedAt = Date.now();
+      if (this.ttlMs <= 0) {
+        tempOwnedByStream = true;
+        return {
+          stream: () => {
+            const read = createReadStream(temporary);
+            const cleanup = (): void => {
+              this.activeTemps.delete(temporary);
+              void rm(temporary, { force: true }).catch(() => {});
+            };
+            read.once("close", cleanup);
+            read.once("error", cleanup);
+            return read;
+          },
+          contentType,
+          contentLength: info.size,
+          storedAt,
+        };
+      }
       // Write the sidecar *before* publishing the data file, so a reader can never see a fresh data
       // file described by the previous entry's metadata (which `get` would then reject on the size
       // check, making the key permanently un-cacheable).
-      const record: Meta = { contentType, storedAt: Date.now(), size: info.size };
+      const record: Meta = { contentType, storedAt, size: info.size };
       await this.exclusive(async () => {
         await writeFile(temporaryMeta, JSON.stringify(record));
         await rename(temporary, data);
@@ -198,7 +287,7 @@ export class FileCache {
       this.log.warn({ err: error, key }, "File cache write failed.");
       throw error;
     } finally {
-      this.activeTemps.delete(temporary);
+      if (!tempOwnedByStream) this.activeTemps.delete(temporary);
       this.activeTemps.delete(temporaryMeta);
     }
   }
@@ -216,6 +305,9 @@ export class FileCache {
     contentType: string,
     open: () => Promise<Readable>,
   ): Promise<{ hit: CacheHit; cached: boolean }> {
+    if (this.ttlMs <= 0) {
+      return { hit: await this.put(key, await open(), contentType), cached: false };
+    }
     const existing = await this.get(key);
     if (existing) return { hit: existing, cached: true };
 

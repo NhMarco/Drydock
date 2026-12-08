@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
-use super::crypto::steam_adler_hash;
-use super::download::{DepotData, DepotDownloadError, DownloadProgress, DownloadStage, joined};
+use super::crypto::{MAXIMUM_CHUNK_BYTES, steam_adler_hash};
+use super::download::{DepotData, DepotDownloadError, DownloadProgress, DownloadStage};
 use super::manifest::{ChunkEntry, FileEntry};
 
 /// The most threads a verify uses, whatever the setting says.
@@ -75,14 +75,14 @@ pub fn verify(
     threads: usize,
     mut progress: impl FnMut(DownloadProgress),
 ) -> Result<VerifyOutcome, DepotDownloadError> {
-    let total = data.total_bytes();
-    let files: Vec<(&FileEntry, PathBuf)> = data
-        .manifests
-        .iter()
-        .flat_map(|manifest| &manifest.files)
-        .filter(|file| !file.is_directory())
-        .map(|file| (file, joined(install_root, &file.path)))
+    let files: Vec<(&FileEntry, PathBuf)> = super::download::resolved_files(data, install_root)
+        .into_iter()
+        .map(|(_, file, target)| (file, target))
         .collect();
+    let total = files
+        .iter()
+        .map(|(file, _)| file.size)
+        .fold(0u64, u64::saturating_add);
     // Every file gets at least one unit, even without chunks: its first unit also checks its size.
     let mut units: Vec<(usize, Range<usize>)> = Vec::new();
     for (index, (file, _)) in files.iter().enumerate() {
@@ -210,7 +210,9 @@ fn open_for_reading(path: &Path) -> Option<(File, u64)> {
 /// Whether the bytes `chunk` describes are in `file` (of `length` bytes) and match its Adler-32.
 /// `buffer` is reused between calls.
 fn chunk_intact(file: &mut File, length: u64, chunk: &ChunkEntry, buffer: &mut Vec<u8>) -> bool {
-    if chunk.offset.saturating_add(u64::from(chunk.uncompressed_len)) > length {
+    if chunk.uncompressed_len > MAXIMUM_CHUNK_BYTES
+        || chunk.offset.saturating_add(u64::from(chunk.uncompressed_len)) > length
+    {
         return false;
     }
     buffer.resize(chunk.uncompressed_len as usize, 0);
@@ -236,7 +238,8 @@ fn incurs_seek_penalty(path: &Path) -> Option<bool> {
     };
 
     // The install root may not exist yet; its nearest existing ancestor is on the same volume.
-    let existing = path.ancestors().find(|candidate| candidate.is_dir())?;
+    let absolute = std::path::absolute(path).ok()?;
+    let existing = absolute.ancestors().find(|candidate| candidate.is_dir())?;
     let wide: Vec<u16> = existing.as_os_str().encode_wide().chain([0]).collect();
     let mut mount_point = [0u16; 1024];
     let mut volume = [0u16; 64];

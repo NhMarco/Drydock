@@ -12,6 +12,7 @@ import type { FastifyBaseLogger } from "fastify";
 import type { Config } from "./config.js";
 import type { GitHubClient } from "./github.js";
 import { GitHubError } from "./github.js";
+import { TtlCache } from "./ttlCache.js";
 
 export interface RepackSource {
   repacker: string;
@@ -125,51 +126,30 @@ export function normalizeRepacks(raw: unknown, log?: FastifyBaseLogger): RepackA
   return apps;
 }
 
-interface CachedRepacks {
-  repacks: RepackApp[];
-  expiresAt: number;
-}
-
 export class RepacksCache {
-  private cached: CachedRepacks | null = null;
-  private inflight: Promise<CachedRepacks> | null = null;
+  private readonly cache: TtlCache<RepackApp[]>;
 
   constructor(
     private readonly config: Config,
     private readonly github: GitHubClient,
     private readonly log: FastifyBaseLogger,
-  ) {}
+  ) {
+    this.cache = new TtlCache(
+      async () => ({
+        value: await this.build(),
+        ttlMs: this.config.repacksTtlSeconds * 1000,
+      }),
+      (error) => {
+        this.log.warn({ err: error }, "Repacks refresh failed; serving previous copy.");
+      },
+    );
+  }
 
   async getRepacks(): Promise<RepackApp[]> {
-    return (await this.load()).repacks;
+    return this.cache.get();
   }
 
-  private async load(): Promise<CachedRepacks> {
-    const now = Date.now();
-    if (this.cached && this.cached.expiresAt > now) return this.cached;
-    if (this.inflight) return this.inflight;
-
-    this.inflight = this.build()
-      .then((built) => {
-        this.cached = built;
-        return built;
-      })
-      .catch((error) => {
-        // On refresh failure keep serving the last good list if we still have one.
-        if (this.cached) {
-          this.log.warn({ err: error }, "Repacks refresh failed; serving previous copy.");
-          return this.cached;
-        }
-        throw error;
-      })
-      .finally(() => {
-        this.inflight = null;
-      });
-
-    return this.inflight;
-  }
-
-  private async build(): Promise<CachedRepacks> {
+  private async build(): Promise<RepackApp[]> {
     // A missing file simply means "no repacks" rather than an error, matching the fixes flow.
     let text: string;
     try {
@@ -177,7 +157,7 @@ export class RepacksCache {
     } catch (error) {
       if (error instanceof GitHubError && error.status === 404) {
         this.log.info("No repacks file present; serving an empty list.");
-        return { repacks: [], expiresAt: Date.now() + this.config.repacksTtlSeconds * 1000 };
+        return [];
       }
       throw error;
     }
@@ -190,6 +170,6 @@ export class RepacksCache {
     }
     const repacks = normalizeRepacks(parsed, this.log);
     this.log.info({ count: repacks.length }, "Repacks list built.");
-    return { repacks, expiresAt: Date.now() + this.config.repacksTtlSeconds * 1000 };
+    return repacks;
   }
 }

@@ -8,8 +8,9 @@
 // request. The client verifies each file against the manifest's git-blob sha, so the proxy
 // does not need to buffer the whole file to re-hash it.
 
-import type { FastifyInstance, FastifyBaseLogger, FastifyReply, preHandlerHookHandler } from "fastify";
-import { GitHubError, type GitHubClient } from "../github.js";
+import type { FastifyInstance, preHandlerHookHandler } from "fastify";
+import type { GitHubClient } from "../github.js";
+import { sendGitHubError } from "../routeError.js";
 import type { ServiceCache } from "../serviceCache.js";
 
 const NAME_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
@@ -31,7 +32,7 @@ export function registerServiceRoutes(
           files: manifest.files.map((f) => ({ name: f.name, sha: f.sha, ...(f.size !== undefined ? { size: f.size } : {}) })),
         });
     } catch (error) {
-      return sendError(reply, req.log, error, "service manifest");
+      return sendGitHubError(reply, req.log, error, "service manifest");
     }
   });
 
@@ -53,18 +54,8 @@ export function registerServiceRoutes(
         if (raw.contentLength !== null) reply.header("Content-Length", String(raw.contentLength));
         return reply.send(raw.stream);
       } catch (error) {
-        return sendError(reply, req.log, error, `service file ${name}`);
+        return sendGitHubError(reply, req.log, error, `service file ${name}`);
       }
     },
   );
-}
-
-function sendError(reply: FastifyReply, log: FastifyBaseLogger, error: unknown, context: string): FastifyReply {
-  if (error instanceof GitHubError) {
-    const status = error.status === 404 ? 404 : error.status === 504 ? 504 : 502;
-    log.warn({ context, githubStatus: error.status }, "GitHub error while serving service payload.");
-    return reply.code(status).send({ error: status === 404 ? "not_found" : "upstream_error" });
-  }
-  log.error({ err: error, context }, "Unexpected service route error.");
-  return reply.code(502).send({ error: "upstream_error" });
 }

@@ -6,12 +6,20 @@ All notable Drydock changes are documented here. The project follows semantic ve
 
 - Refreshed the desktop UI with the existing brand palette: clearer typography, navigation,
   buttons, panels, and focus states throughout the app.
-- Store, Library and Details use a 1,600-pixel maximum width; form pages keep a 1,040-pixel cap.
-- Featured recommendations, New Releases and Denuvo offer a responsive grid or compact list through
-  icon controls beside each catalogue heading. Cards use standard-size portraits; only the hero
-  tries sharper `_2x` art.
-- Navigation and action labels retain uppercase casing, and the hero uses the product's tagline.
-  Game actions and API contracts are unchanged.
+- Hardened core file transactions, settings backup recovery, decompression bounds, proxy HMAC
+  verification, cache eviction, and SSRF redirect validation across Rust Core and the proxy.
+- Added a true offline mode (`CONTINUE OFFLINE`), navigation history, search clear button & shortcuts
+  (`Ctrl+K` / `Ctrl+F`, `Alt+Left`, `Esc`), Library filter + active badges + `OPEN FOLDER`, queue
+  reordering (`↑`/`↓`), direct download cancellation, ETA display, manual Update checks, status
+  details/copy dialog, confirmation dialogs for destructive actions, accessibility focus rings, and
+  `800×500` responsive layouts.
+- Cut idle CPU/GPU usage near zero via static backdrop rendering and event-driven background repaints,
+  halved `SearchIndex` memory, deduplicated proxy caches (`TtlCache`), removed legacy `/v1/emu/*` and
+  `/v1/app-info/:appid` proxy routes, aligned crate version to `1.5.2` (with `DRYDOCK_RELEASE_VERSION`
+  wired into Windows resources), and hardened CI/Docker release tooling.
+- Enabled OS native root certificates (`rustls-tls-native-roots`) and system proxy support
+  (`system-proxy`) in `reqwest` alongside a transient startup retry and underlying transport/TLS
+  error details for `/v1/auth/session`.
 
 ## 1.1.1 - 2026-09-11
 

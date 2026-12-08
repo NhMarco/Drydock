@@ -5,7 +5,7 @@ import type { FastifyInstance } from "fastify";
 import type { GamelistCache } from "../gamelistCache.js";
 
 export function registerHealthRoute(app: FastifyInstance, cache: GamelistCache): void {
-  app.get("/v1/health", { config: { rateLimit: false } }, async (_req, reply) => {
+  app.get("/v1/health", { logLevel: "silent", config: { rateLimit: false } }, async (_req, reply) => {
     const snapshot = cache.current;
     return reply.code(200).send({
       status: "ok",

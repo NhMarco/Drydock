@@ -213,7 +213,7 @@ export async function repairPackageKeys(
   alternatives: () => Promise<AlternativeLua[]>,
 ): Promise<KeyRepair> {
   const unchanged: KeyRepair = { zip: null, repaired: [], unrepaired: [] };
-  const entries = readZipEntries(zip);
+  const entries = readZipEntries(zip, [".lua", ".manifest"]);
   if (!entries) return unchanged;
 
   // The first Lua's key for a depot wins over a later Lua's, as in the app.

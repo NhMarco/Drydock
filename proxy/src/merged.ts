@@ -76,7 +76,7 @@ function moreTelling(current: unknown, next: unknown): unknown {
 // deactivated provider (e.g. steamtools/depotbox) simply isn't in the list and never contributes.
 export interface NamedGamelistSource {
   name: string;
-  source: GamelistSource;
+  source: GamelistSource & { fetchGames?: () => Promise<RawGame[]> };
 }
 export interface NamedLuaSource {
   name: string;
@@ -114,8 +114,9 @@ export class MergedGamelistSource implements GamelistSource {
         // Scoped so the raw string is unreachable — and collectable — before the next fetch starts.
         let count = 0;
         {
-          const raw = await named.source.fetchGamelist();
-          const games = parseGames(raw);
+          const games = named.source.fetchGames
+            ? await named.source.fetchGames()
+            : parseGames(await named.source.fetchGamelist());
           const listing = this.index ? buildListing(named.name, games) : null;
           if (listing) this.index?.set(named.name, listing);
           for (const game of games) {

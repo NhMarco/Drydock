@@ -41,6 +41,7 @@ pub fn is_valid_steam_directory(path: Option<&Path>) -> bool {
         path.join("steam.exe").is_file()
             || path.join("steam.sh").is_file()
             || path.join("steam_osx").is_file()
+            || path.join("ubuntu12_32").join("steam").is_file()
     }
 }
 
@@ -59,19 +60,27 @@ pub fn discover_steam(configured_root: Option<&Path>) -> SteamDiscovery {
         return SteamDiscovery::default();
     };
 
-    let mut libraries = BTreeSet::from([root.clone()]);
+    let mut seen_libraries = BTreeSet::new();
+    let mut libraries = Vec::new();
+    let mut record_library = |candidate: PathBuf| {
+        let canonical = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+        if seen_libraries.insert(canonical) {
+            libraries.push(candidate);
+        }
+    };
+    record_library(root.clone());
     let library_file = root.join("steamapps").join("libraryfolders.vdf");
     if let Ok(text) = fs::read_to_string(library_file) {
         for library in parse_library_paths(&text) {
             if library.join("steamapps").is_dir() {
-                libraries.insert(library);
+                record_library(library);
             }
         }
     }
 
     SteamDiscovery {
         root: Some(root),
-        libraries: libraries.into_iter().collect(),
+        libraries,
     }
 }
 
@@ -123,12 +132,7 @@ pub fn load_manifests(discovery: &SteamDiscovery) -> Result<Vec<SteamManifest>, 
     }
 
     let mut manifests: Vec<_> = manifests.into_values().collect();
-    manifests.sort_by(|left, right| {
-        left.name
-            .to_lowercase()
-            .cmp(&right.name.to_lowercase())
-            .then(left.app_id.cmp(&right.app_id))
-    });
+    manifests.sort_by_cached_key(|manifest| (manifest.name.to_lowercase(), manifest.app_id));
     Ok(manifests)
 }
 
@@ -143,12 +147,12 @@ pub fn parse_manifest(
         .map_err(|_| SteamError::InvalidField("appid"))?;
     let name = required(&values, "name")?.trim().to_owned();
     let install_dir_name = required(&values, "installdir")?.trim().to_owned();
-    if name.is_empty() || install_dir_name.is_empty() {
-        return Err(SteamError::InvalidField("name or installdir"));
-    }
-    let components = install_dir_name.split(['/', '\\']).collect::<Vec<_>>();
-    if components.len() != 1 || matches!(components[0], "" | "." | "..") || components[0].contains(':') {
-        return Err(SteamError::InvalidField("installdir"));
+    if name.is_empty() || !crate::safe_path::is_portable_path_segment(&install_dir_name) {
+        return Err(SteamError::InvalidField(if name.is_empty() {
+            "name or installdir"
+        } else {
+            "installdir"
+        }));
     }
 
     Ok(SteamManifest {
@@ -188,10 +192,47 @@ fn optional_number(values: &HashMap<String, String>, name: &str) -> Option<u64> 
 
 fn quoted_pairs(text: &str) -> HashMap<String, String> {
     let mut values = HashMap::new();
+    let mut depth: usize = 0;
+
     for line in text.lines() {
-        let strings = quoted_strings(line);
-        if strings.len() >= 2 {
-            values.insert(strings[0].to_ascii_lowercase(), strings[1].clone());
+        let mut pending_key: Option<String> = None;
+        let mut chars = line.chars().peekable();
+        while let Some(character) = chars.next() {
+            match character {
+                '/' if chars.peek() == Some(&'/') => break,
+                '"' => {
+                    let mut token = String::new();
+                    let mut escaped = false;
+                    for inner in chars.by_ref() {
+                        if escaped {
+                            token.push(inner);
+                            escaped = false;
+                        } else if inner == '\\' {
+                            escaped = true;
+                        } else if inner == '"' {
+                            break;
+                        } else {
+                            token.push(inner);
+                        }
+                    }
+                    if depth == 1 {
+                        if let Some(key) = pending_key.take() {
+                            values.insert(key.to_ascii_lowercase(), token);
+                        } else {
+                            pending_key = Some(token);
+                        }
+                    }
+                }
+                '{' => {
+                    pending_key = None;
+                    depth = depth.saturating_add(1);
+                }
+                '}' => {
+                    pending_key = None;
+                    depth = depth.saturating_sub(1);
+                }
+                _ => {}
+            }
         }
     }
     values
@@ -346,12 +387,6 @@ fn is_steam_root(path: &Path) -> bool {
 pub enum SteamError {
     #[error("cannot read Steam directory {path}: {source}")]
     ReadDirectory {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error("cannot read Steam manifest {path}: {source}")]
-    ReadManifest {
         path: PathBuf,
         #[source]
         source: std::io::Error,
@@ -511,5 +546,72 @@ mod tests {
         assert_eq!(manifests[0].app_id, 42);
         assert_eq!(manifests[0].name, "Complete Copy");
         assert!(manifests[0].is_fully_installed());
+    }
+
+    #[test]
+    fn nested_vdf_blocks_do_not_overwrite_top_level_fields() {
+        let text = r#"
+            "AppState"
+            {
+                "appid" "42"
+                "name" "Outer Game"
+                "installdir" "OuterGame"
+                "InstalledDepots"
+                {
+                    "43"
+                    {
+                        "name" "Wrong Nested Name"
+                        "appid" "999999"
+                        "installdir" "WrongDir"
+                    }
+                }
+                "StateFlags" "4"
+            }
+        "#;
+        let manifest =
+            parse_manifest(text, Path::new("C:/Steam"), Path::new("appmanifest_42.acf")).expect("parse");
+        assert_eq!(manifest.app_id, 42);
+        assert_eq!(manifest.name, "Outer Game");
+        assert_eq!(manifest.install_dir_name, "OuterGame");
+        assert_eq!(manifest.state_flags, 4);
+    }
+
+    #[test]
+    fn rejects_reserved_windows_device_name_as_install_directory() {
+        let text = r#"
+            "AppState"
+            {
+                "appid" "42"
+                "name" "Reserved"
+                "StateFlags" "4"
+                "installdir" "CON"
+            }
+        "#;
+        assert!(matches!(
+            parse_manifest(text, Path::new("C:/Steam"), Path::new("appmanifest_42.acf")),
+            Err(SteamError::InvalidField("installdir"))
+        ));
+    }
+
+    #[test]
+    fn discover_steam_deduplicates_canonical_library_paths() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("Steam");
+        fs::create_dir_all(root.join("steamapps")).expect("steamapps");
+        #[cfg(target_os = "windows")]
+        fs::write(root.join("steam.exe"), b"").expect("steam.exe");
+        #[cfg(target_os = "linux")]
+        fs::write(root.join("steam.sh"), b"").expect("steam.sh");
+        let via_dotdot = temp.path().join("sub").join("..").join("Steam");
+        fs::create_dir_all(temp.path().join("sub")).expect("sub");
+        let escaped = via_dotdot.to_string_lossy().replace('\\', "\\\\");
+        fs::write(
+            root.join("steamapps").join("libraryfolders.vdf"),
+            format!("\"libraryfolders\"\n{{\n    \"0\" {{ \"path\" \"{escaped}\" }}\n}}\n"),
+        )
+        .expect("libraryfolders");
+
+        let discovery = discover_steam(Some(&root));
+        assert_eq!(discovery.libraries.len(), 1);
     }
 }

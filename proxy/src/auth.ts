@@ -12,12 +12,14 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest, preHandlerHookHandler } from "fastify";
 import type { Config } from "./config.js";
 import { NonceStore, verifyHmac } from "./hmac.js";
-import { bearerToken, verifySession, type SessionUser } from "./session.js";
+import { bearerToken, verifySessionDetailed, type SessionUser } from "./session.js";
 
 declare module "fastify" {
   interface FastifyRequest {
     /** The logged-in user, when the request carries a valid session token. */
     drydockUser?: SessionUser;
+    /** The Discord user ID when the bearer token belongs to a banned account. */
+    drydockBannedId?: string;
   }
 }
 
@@ -31,8 +33,9 @@ export function attachSession(app: FastifyInstance, config: Config): void {
     if (config.sessionSecrets.length === 0) return;
     const token = bearerToken(req.headers.authorization);
     if (!token) return;
-    const user = verifySession(token, config.sessionSecrets, config.bannedDiscordIds);
-    if (user) req.drydockUser = user;
+    const checked = verifySessionDetailed(token, config.sessionSecrets, config.bannedDiscordIds);
+    if (checked.status === "ok") req.drydockUser = checked.user;
+    else if (checked.status === "banned") req.drydockBannedId = checked.userId;
   });
 }
 
@@ -41,15 +44,47 @@ export function clientKey(req: FastifyRequest): string {
   return req.drydockUser ? `user:${req.drydockUser.id}` : `ip:${req.ip}`;
 }
 
+const SENSITIVE_QUERY_KEYS = new Set(["code", "ticket", "state", "key", "token", "secret"]);
+
+/** Redacts OAuth codes, one-time tickets, state values, and API keys from logged URLs. */
+export function redactAuthUrl(rawUrl: string): string {
+  const queryStart = rawUrl.indexOf("?");
+  if (queryStart === -1) return rawUrl;
+  const path = rawUrl.slice(0, queryStart);
+  const params = new URLSearchParams(rawUrl.slice(queryStart + 1));
+  let mutated = false;
+  for (const key of params.keys()) {
+    if (SENSITIVE_QUERY_KEYS.has(key.toLowerCase())) {
+      params.set(key, "[REDACTED]");
+      mutated = true;
+    }
+  }
+  return mutated ? `${path}?${params.toString()}` : rawUrl;
+}
+
 export interface AuthOptions {
   /** For the login itself: the app cannot have a session before it has logged in. */
   allowWithoutLogin?: boolean;
 }
 
-export function createAuthHook(config: Config, options: AuthOptions = {}): preHandlerHookHandler {
+export type AuthHook = preHandlerHookHandler & { stop?: () => void };
+
+export function createAuthHook(config: Config, options: AuthOptions = {}): AuthHook {
   const nonceStore = new NonceStore(config.hmacWindowSeconds);
 
-  return async function authHook(req: FastifyRequest, reply: FastifyReply): Promise<FastifyReply | void> {
+  const authHook: AuthHook = async function authHook(
+    req: FastifyRequest,
+    reply: FastifyReply,
+  ): Promise<FastifyReply | void> {
+    if (req.drydockBannedId) {
+      req.log.warn(
+        { ip: req.ip, discordId: req.drydockBannedId, path: redactAuthUrl(req.url) },
+        "Rejected banned Discord account.",
+      );
+      reply.code(403).send({ error: "banned" });
+      return reply;
+    }
+
     if (!config.requireAuth) return;
 
     const result = verifyHmac(req, {
@@ -60,7 +95,10 @@ export function createAuthHook(config: Config, options: AuthOptions = {}): preHa
 
     if (!result.ok) {
       // Log the reason for abuse analysis but never leak it to the caller.
-      req.log.warn({ ip: req.ip, path: req.url, reason: result.reason }, "Rejected unauthenticated request.");
+      req.log.warn(
+        { ip: req.ip, path: redactAuthUrl(req.url), reason: result.reason },
+        "Rejected unauthenticated request.",
+      );
       reply.code(401).send({ error: "unauthorized" });
       return reply;
     }
@@ -73,4 +111,6 @@ export function createAuthHook(config: Config, options: AuthOptions = {}): preHa
 
     return;
   };
+  authHook.stop = () => nonceStore.stop();
+  return authHook;
 }

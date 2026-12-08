@@ -28,6 +28,8 @@ const SERVER_DIRECTORY_URL: &str =
     "https://api.steampowered.com/IContentServerDirectoryService/GetServersForSteamPipe/v1/";
 /// A single encrypted chunk is at most 1 MiB compressed; cap the read generously.
 const MAXIMUM_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+/// Steam's `GetServersForSteamPipe` JSON list is normally tens of KiB.
+const MAXIMUM_DIRECTORY_BYTES: usize = 2 * 1024 * 1024;
 
 /// How often a pick ignores the scores and takes a random server, so one that answered slowly once
 /// (typically for a chunk it first had to fetch itself) gets measured again.
@@ -53,6 +55,8 @@ pub enum CdnError {
     Status(u16),
     #[error("chunk exceeded the size limit")]
     TooLarge,
+    #[error("invalid content server directory response: {0}")]
+    DirectoryJson(#[from] serde_json::Error),
     #[error("the download was stopped")]
     Cancelled,
     #[error(transparent)]
@@ -106,7 +110,20 @@ impl CdnClient {
             .query(&[("cell_id", cell_id.to_string())])
             .send()?
             .error_for_status()?;
-        let document: ServerDirectoryResponse = response.json()?;
+        let expected = response.content_length();
+        if expected.is_some_and(|len| len > MAXIMUM_DIRECTORY_BYTES as u64) {
+            return Err(CdnError::TooLarge);
+        }
+        let mut bytes = Vec::with_capacity(
+            crate::safe_path::capacity_hint(expected.unwrap_or(0)).min(MAXIMUM_DIRECTORY_BYTES),
+        );
+        response
+            .take((MAXIMUM_DIRECTORY_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAXIMUM_DIRECTORY_BYTES {
+            return Err(CdnError::TooLarge);
+        }
+        let document: ServerDirectoryResponse = serde_json::from_slice(&bytes)?;
         let servers = usable_servers(document.response.servers, app_id);
         if servers.is_empty() {
             return Err(CdnError::NoServers);
@@ -149,6 +166,18 @@ impl CdnClient {
         chunk: &ChunkEntry,
         cancel: &AtomicBool,
     ) -> Result<Vec<u8>, CdnError> {
+        self.fetch_chunk_until(server, depot_id, chunk, || cancel.load(Ordering::Relaxed))
+    }
+
+    /// Downloads one chunk's encrypted bytes from `server`, stopping promptly once `should_stop()`
+    /// returns `true`.
+    pub(crate) fn fetch_chunk_until<F: Fn() -> bool>(
+        &self,
+        server: &ContentServer,
+        depot_id: u32,
+        chunk: &ChunkEntry,
+        should_stop: F,
+    ) -> Result<Vec<u8>, CdnError> {
         let url = server.chunk_url(depot_id, &chunk.id_hex());
         let response = self.client.get(&url).send()?;
         if !response.status().is_success() {
@@ -163,7 +192,7 @@ impl CdnClient {
         let mut reader = response.take(MAXIMUM_CHUNK_BYTES + 1);
         let mut buffer = [0u8; 64 * 1024];
         loop {
-            if cancel.load(Ordering::Relaxed) {
+            if should_stop() {
                 return Err(CdnError::Cancelled);
             }
             match reader.read(&mut buffer) {

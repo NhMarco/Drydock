@@ -5,8 +5,8 @@
 // The list is validated and briefly cached (repacksCache.ts). There are no file downloads here:
 // each source is just an http(s) link the client opens in the user's browser.
 
-import type { FastifyInstance, FastifyBaseLogger, FastifyReply, preHandlerHookHandler } from "fastify";
-import { GitHubError } from "../github.js";
+import type { FastifyInstance, preHandlerHookHandler } from "fastify";
+import { sendGitHubError } from "../routeError.js";
 import type { RepacksCache } from "../repacksCache.js";
 
 export function registerRepacksRoute(
@@ -19,17 +19,7 @@ export function registerRepacksRoute(
       const repacks = await cache.getRepacks();
       return reply.code(200).header("Cache-Control", "no-store").send({ repacks });
     } catch (error) {
-      return sendError(reply, req.log, error);
+      return sendGitHubError(reply, req.log, error, "repacks", false);
     }
   });
-}
-
-function sendError(reply: FastifyReply, log: FastifyBaseLogger, error: unknown): FastifyReply {
-  if (error instanceof GitHubError) {
-    const status = error.status === 504 ? 504 : 502;
-    log.warn({ githubStatus: error.status }, "GitHub error while serving repacks.");
-    return reply.code(status).send({ error: "upstream_error" });
-  }
-  log.error({ err: error }, "Unexpected repacks route error.");
-  return reply.code(502).send({ error: "upstream_error" });
 }

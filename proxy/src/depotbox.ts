@@ -10,7 +10,7 @@
 
 import type { Readable } from "node:stream";
 import type { Config } from "./config.js";
-import { type Deadline, fetchWithDeadline, readBody, streamBody } from "./http.js";
+import { type Deadline, fetchWithDeadline, readBody, releaseResponse, streamBody } from "./http.js";
 import { UpstreamError, upstreamError, type LuaResult } from "./upstream.js";
 
 const DEPOTBOX: Deadline = { label: "DepotBox", error: upstreamError };
@@ -51,8 +51,11 @@ export class DepotBoxClient implements GamelistSource, LuaSource {
       `${this.config.depotboxBase}/api/gamelist/games`,
       this.config.gamelistTimeoutMs,
     );
-    if (!response.ok) throw new UpstreamError(response.status, `Gamelist upstream returned ${response.status}.`);
-    return await readBody(response.text(), DEPOTBOX);
+    if (!response.ok) {
+      await releaseResponse(response);
+      throw new UpstreamError(response.status, `Gamelist upstream returned ${response.status}.`);
+    }
+    return await readBody(response.text(), DEPOTBOX, response);
   }
 
   async fetchLua(appid: string): Promise<LuaResult> {
@@ -62,10 +65,11 @@ export class DepotBoxClient implements GamelistSource, LuaSource {
       this.config.depotboxLuaTimeoutMs,
     );
     if (!response.ok) {
+      await releaseResponse(response);
       throw new UpstreamError(response.status, `Lua upstream returned ${response.status} for AppID ${appid}.`);
     }
     const contentType = response.headers.get("content-type") ?? "text/plain; charset=utf-8";
-    return { appid, body: await readBody(response.text(), DEPOTBOX), contentType };
+    return { appid, body: await readBody(response.text(), DEPOTBOX, response), contentType };
   }
 
   // Opens a streaming download of the per-app depot package (a ZIP containing the depot manifests
@@ -77,6 +81,7 @@ export class DepotBoxClient implements GamelistSource, LuaSource {
       this.config.depotPackageTimeoutMs,
     );
     if (!response.ok || !response.body) {
+      await releaseResponse(response);
       throw new UpstreamError(
         response.ok ? 502 : response.status,
         `Depot package upstream returned ${response.status} for AppID ${appid}.`,

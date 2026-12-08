@@ -1,17 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createServer, type IncomingHttpHeaders, type RequestListener, type Server } from "node:http";
 import Fastify, { type FastifyBaseLogger } from "fastify";
+import { DenuvoFixesCache } from "./denuvoFixesCache.js";
 import { FileCache } from "./fileCache.js";
+import { LauncherIndex } from "./launcherCheck.js";
 import { MergedGamelistSource, MergedLuaSource, looksLikeLua } from "./merged.js";
 import { ProviderCooldown } from "./merged.js";
 import { UpstreamError, upstreamError } from "./upstream.js";
-import { fetchWithDeadline, type Deadline } from "./http.js";
+import { fetchWithDeadline, readBody, releaseResponse, retryAfterSeconds, type Deadline } from "./http.js";
 import { requireZip } from "./packageCheck.js";
 import { registerDepotRoutes, type DepotUpstreams } from "./routes/depot.js";
 import { loadConfig } from "./config.js";
@@ -292,4 +294,200 @@ test("a streamed depot package body is fully cached", async () => {
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("retryAfterSeconds handles Unix epoch reset, HTTP-date, and caps long waits", () => {
+  const futureEpoch = String(Math.floor(Date.now() / 1000) + 120);
+  const epochWait = retryAfterSeconds(new Headers({ "x-ratelimit-reset": futureEpoch }));
+  assert.ok(epochWait !== undefined && epochWait >= 115 && epochWait <= 125, `epochWait=${epochWait}`);
+
+  const farFutureEpoch = String(Math.floor(Date.now() / 1000) + 10_000);
+  assert.equal(retryAfterSeconds(new Headers({ "x-ratelimit-reset": farFutureEpoch })), 900);
+
+  const futureDate = new Date(Date.now() + 30_000).toUTCString();
+  const dateWait = retryAfterSeconds(new Headers({ "retry-after": futureDate }));
+  assert.ok(dateWait !== undefined && dateWait >= 25 && dateWait <= 35, `dateWait=${dateWait}`);
+});
+
+test("fetchWithDeadline clears its deadline timer on errors and completed body reads", async () => {
+  const ok = await serve((req, res) => {
+    if (req.url === "/429") {
+      res.writeHead(429, { "retry-after": "5" });
+      res.end("slow");
+    } else {
+      res.writeHead(200);
+      res.end("done");
+    }
+  });
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  let active = 0;
+  const tracked = new Set<unknown>();
+  globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    const id = realSetTimeout(fn, ms, ...args);
+    if (ms === 60_000) {
+      tracked.add(id);
+      active += 1;
+    }
+    return id;
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+    if (id !== undefined && tracked.delete(id)) active -= 1;
+    return realClearTimeout(id);
+  }) as typeof clearTimeout;
+  try {
+    const res1 = await fetchWithDeadline(`${ok.base}/ok`, {}, 60_000, TEST);
+    assert.equal(await readBody(res1.text(), TEST, res1), "done");
+    assert.equal(active, 0, "timer cleared after readBody");
+
+    const res2 = await fetchWithDeadline(`${ok.base}/ok`, {}, 60_000, TEST);
+    await releaseResponse(res2);
+    assert.equal(active, 0, "timer cleared after releaseResponse");
+
+    await assert.rejects(fetchWithDeadline(`${ok.base}/429`, {}, 60_000, TEST));
+    assert.equal(active, 0, "timer cleared on 429 throw");
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+    globalThis.clearTimeout = realClearTimeout;
+    await stop(ok.server);
+  }
+});
+
+test("fetchWithDeadline rejects invalid, downgraded, and public-to-private SSRF redirects", async () => {
+  const previousFetch = globalThis.fetch;
+  let nextStatus = 302;
+  let nextLocation: string | null = null;
+  globalThis.fetch = async () => {
+    const headers = new Headers();
+    if (nextLocation !== null) headers.set("location", nextLocation);
+    return new Response("redirecting", { status: nextStatus, headers });
+  };
+  try {
+    for (const badLocation of [
+      "http://[invalid-host",
+      "http://cdn.example/downgrade",
+      "ftp://cdn.example/file",
+      "https://127.0.0.1/secret",
+      "http://169.254.169.254/latest/meta-data",
+      "https://[::ffff:127.0.0.1]/admin",
+      "https://localhost/admin",
+    ]) {
+      nextStatus = 302;
+      nextLocation = badLocation;
+      await assert.rejects(fetchWithDeadline("https://cdn.example/start", {}, 5_000, TEST), UpstreamError);
+    }
+
+    nextStatus = 300;
+    nextLocation = "https://127.0.0.1/should-not-follow";
+    const choice = await fetchWithDeadline("https://cdn.example/start", {}, 5_000, TEST);
+    assert.equal(choice.status, 300);
+    await releaseResponse(choice);
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
+test("DenuvoFixesCache awaits launcher verdicts and LauncherIndex queues concurrent checks", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "drydock-launcher-ready-"));
+  try {
+    const file = join(dir, "fix-launchers.json");
+    const now = Date.now();
+    await writeFile(
+      file,
+      JSON.stringify({
+        "100": { launcher: null, checkedAt: now },
+        "200": { launcher: "ubisoft", checkedAt: now },
+      }),
+    );
+    const checked: number[] = [];
+    const launchers = new LauncherIndex({
+      blocked: ["ubisoft"],
+      file,
+      spacingMs: 0,
+      fetchFacts: async (appid) => {
+        checked.push(appid);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return {};
+      },
+      log,
+    });
+    const github = {
+      listDirectory: async () => [
+        { type: "file", name: "100.lua", path: "Files/fix/100.lua", size: 10, sha: "a" },
+        { type: "file", name: "100.zip", path: "Files/fix/100.zip", size: 10, sha: "b" },
+        { type: "file", name: "200.lua", path: "Files/fix/200.lua", size: 10, sha: "c" },
+        { type: "file", name: "200.zip", path: "Files/fix/200.zip", size: 10, sha: "d" },
+      ],
+    } as never;
+    const fixesCache = new DenuvoFixesCache(
+      { fixDirectory: "Files/fix", fixesManifestTtlSeconds: 300 } as Config,
+      github,
+      log,
+      launchers,
+    );
+    const fixes = await fixesCache.getFixes();
+    assert.deepEqual(
+      fixes.map((fix) => fix.appid),
+      [100],
+    );
+
+    const firstPass = launchers.check([300]);
+    const queuedPass = launchers.check([301]);
+    await Promise.all([firstPass, queuedPass]);
+    assert.ok(checked.includes(300) && checked.includes(301), `checked=${checked.join(",")}`);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("MergedGamelistSource uses fetchGames directly when available", async () => {
+  let fetchGamelistCalls = 0;
+  let fetchGamesCalls = 0;
+  const merged = new MergedGamelistSource(
+    [
+      {
+        name: "ryu",
+        source: {
+          fetchGames: async () => {
+            fetchGamesCalls += 1;
+            return [{ appid: 730, name: "Counter-Strike 2", tags: ["FPS"] }];
+          },
+          fetchGamelist: async () => {
+            fetchGamelistCalls += 1;
+            return JSON.stringify({ games: [] });
+          },
+        },
+      },
+    ],
+    log,
+  );
+
+  const json = await merged.fetchGamelist();
+  const parsed = JSON.parse(json) as { games: Array<{ appid: number; name: string; tags: string[] }> };
+  assert.equal(fetchGamesCalls, 1);
+  assert.equal(fetchGamelistCalls, 0);
+  assert.deepEqual(parsed.games, [{ appid: 730, name: "Counter-Strike 2", tags: ["FPS"] }]);
+});
+
+test("requireZip assembles multi-chunk headers cleanly before inspecting entries", async () => {
+  const archive = zipWith(["100.lua", "100_1.manifest"]);
+  const smallChunks = [archive.subarray(0, 2), archive.subarray(2, 10), archive.subarray(10)];
+  const stream = Readable.from(smallChunks);
+  const checked = await requireZip(
+    { stream, contentLength: archive.length, contentType: "application/zip" },
+    "TestProvider",
+    1024,
+    true,
+  );
+  const collected: Buffer[] = [];
+  await pipeline(
+    checked,
+    new Writable({
+      write(chunk, _enc, cb) {
+        collected.push(Buffer.from(chunk as Uint8Array));
+        cb();
+      },
+    }),
+  );
+  assert.deepEqual(Buffer.concat(collected), archive);
 });

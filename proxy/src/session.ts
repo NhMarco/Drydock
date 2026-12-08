@@ -47,6 +47,46 @@ export function issueSession(
   return `${signed}.${sign(secret, signed).toString("base64url")}`;
 }
 
+export type SessionCheck =
+  | { status: "ok"; user: SessionUser }
+  | { status: "banned"; userId: string }
+  | { status: "invalid" };
+
+/**
+ * Checks a session token, distinguishing a banned account from an invalid or expired token so
+ * callers can reject banned accounts explicitly even when anonymous access is otherwise allowed.
+ */
+export function verifySessionDetailed(
+  token: string,
+  secrets: string[],
+  banned: ReadonlySet<string>,
+  now = Math.floor(Date.now() / 1000),
+): SessionCheck {
+  if (token.length > MAXIMUM_TOKEN_LENGTH) return { status: "invalid" };
+  const parts = token.split(".");
+  if (parts.length !== 3 || parts[0] !== PREFIX) return { status: "invalid" };
+  const [, payload, signature] = parts as [string, string, string];
+  const given = Buffer.from(signature, "base64url");
+  const signed = `${PREFIX}.${payload}`;
+  const valid = secrets.some((secret) => {
+    const expected = sign(secret, signed);
+    return expected.length === given.length && timingSafeEqual(expected, given);
+  });
+  if (!valid) return { status: "invalid" };
+  let claims: unknown;
+  try {
+    claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+  } catch {
+    return { status: "invalid" };
+  }
+  if (typeof claims !== "object" || claims === null) return { status: "invalid" };
+  const { uid, name, exp } = claims as Record<string, unknown>;
+  if (typeof uid !== "string" || !/^\d{1,25}$/.test(uid)) return { status: "invalid" };
+  if (typeof exp !== "number" || exp <= now) return { status: "invalid" };
+  if (banned.has(uid)) return { status: "banned", userId: uid };
+  return { status: "ok", user: { id: uid, name: typeof name === "string" ? name : uid, expiresAt: exp } };
+}
+
 /**
  * The user a token belongs to, or null when it is malformed, signed with no current secret,
  * expired, or belongs to a banned account.
@@ -57,29 +97,8 @@ export function verifySession(
   banned: ReadonlySet<string>,
   now = Math.floor(Date.now() / 1000),
 ): SessionUser | null {
-  if (token.length > MAXIMUM_TOKEN_LENGTH) return null;
-  const parts = token.split(".");
-  if (parts.length !== 3 || parts[0] !== PREFIX) return null;
-  const [, payload, signature] = parts as [string, string, string];
-  const given = Buffer.from(signature, "base64url");
-  const signed = `${PREFIX}.${payload}`;
-  const valid = secrets.some((secret) => {
-    const expected = sign(secret, signed);
-    return expected.length === given.length && timingSafeEqual(expected, given);
-  });
-  if (!valid) return null;
-  let claims: unknown;
-  try {
-    claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
-  } catch {
-    return null;
-  }
-  if (typeof claims !== "object" || claims === null) return null;
-  const { uid, name, exp } = claims as Record<string, unknown>;
-  if (typeof uid !== "string" || !/^\d{1,25}$/.test(uid)) return null;
-  if (typeof exp !== "number" || exp <= now) return null;
-  if (banned.has(uid)) return null;
-  return { id: uid, name: typeof name === "string" ? name : uid, expiresAt: exp };
+  const checked = verifySessionDetailed(token, secrets, banned, now);
+  return checked.status === "ok" ? checked.user : null;
 }
 
 /** The bearer token of a request, if it carries one. */

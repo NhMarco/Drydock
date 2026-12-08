@@ -11,7 +11,7 @@
 
 import type { Readable } from "node:stream";
 import type { Config } from "./config.js";
-import { type Deadline, fetchWithDeadline, readBody, streamBody } from "./http.js";
+import { type Deadline, fetchWithDeadline, readBody, releaseResponse, streamBody } from "./http.js";
 
 export class GitHubError extends Error {
   constructor(
@@ -70,19 +70,31 @@ export class GitHubClient {
   // `Files/fix` simply means "no fixes" rather than an error (matches the Rust client).
   async listDirectory(path: string): Promise<ContentEntry[]> {
     const response = await this.send(this.contentsUrl(path), ACCEPT_JSON);
-    if (response.status === 404) return [];
-    if (!response.ok) throw new GitHubError(response.status, `GitHub listing returned ${response.status} for ${path}.`);
+    if (response.status === 404) {
+      await releaseResponse(response);
+      return [];
+    }
+    if (!response.ok) {
+      await releaseResponse(response);
+      throw new GitHubError(response.status, `GitHub listing returned ${response.status} for ${path}.`);
+    }
     const length = Number(response.headers.get("content-length") ?? "0");
-    if (length > MAX_LISTING_BYTES) throw new GitHubError(502, "GitHub listing was too large.");
-    const data = (await readBody(response.json(), GITHUB)) as unknown;
+    if (length > MAX_LISTING_BYTES) {
+      await releaseResponse(response);
+      throw new GitHubError(502, "GitHub listing was too large.");
+    }
+    const data = (await readBody(response.json(), GITHUB, response)) as unknown;
     if (!Array.isArray(data)) throw new GitHubError(502, `GitHub listing for ${path} was not a directory.`);
     return data as ContentEntry[];
   }
 
   async fetchRawText(path: string): Promise<string> {
     const response = await this.send(this.contentsUrl(path), ACCEPT_RAW);
-    if (!response.ok) throw new GitHubError(response.status, `GitHub raw returned ${response.status} for ${path}.`);
-    return await readBody(response.text(), GITHUB);
+    if (!response.ok) {
+      await releaseResponse(response);
+      throw new GitHubError(response.status, `GitHub raw returned ${response.status} for ${path}.`);
+    }
+    return await readBody(response.text(), GITHUB, response);
   }
 
   // Opens a streaming download for a repository file. The caller pipes it straight to the
@@ -90,6 +102,7 @@ export class GitHubClient {
   async openRawStream(path: string): Promise<RawStream> {
     const response = await this.send(this.contentsUrl(path), ACCEPT_RAW, true);
     if (!response.ok || !response.body) {
+      await releaseResponse(response);
       throw new GitHubError(response.ok ? 502 : response.status, `GitHub raw returned ${response.status} for ${path}.`);
     }
     const lengthHeader = response.headers.get("content-length");

@@ -5,7 +5,7 @@
 // volume so a restart serves data immediately and a temporary upstream outage is survivable.
 
 import { createHash } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { gzip, gunzip } from "node:zlib";
@@ -56,6 +56,7 @@ export class GamelistCache {
   private snapshot: GamelistSnapshot | null = null;
   private refreshing: Promise<void> | null = null;
   private timer: NodeJS.Timeout | null = null;
+  private stopped = false;
 
   private readonly gzipPath: string;
   private readonly metaPath: string;
@@ -73,12 +74,31 @@ export class GamelistCache {
     return this.snapshot;
   }
 
+  // Creates the cache directory and loads any persisted snapshot so the server can start serving
+  // immediately without waiting for upstream fetches.
+  async loadPersisted(): Promise<void> {
+    await mkdir(this.config.dataDir, { recursive: true });
+    await this.loadFromDisk();
+  }
+
+  // Triggers an immediate background refresh (logging appropriately if cold or stale) and
+  // schedules periodic refreshes thereafter.
+  startBackground(): void {
+    void this.refresh().catch((error) => {
+      if (!this.snapshot) {
+        this.log.error({ err: error }, "Initial gamelist fetch failed; will retry on the refresh interval.");
+      } else {
+        this.log.warn({ err: error }, "Background gamelist refresh after boot failed; serving persisted copy.");
+      }
+    });
+    this.scheduleNext();
+  }
+
   // Loads any persisted copy, then guarantees a usable snapshot before returning, then
   // schedules periodic refreshes. Never throws: if the very first fetch fails and no
   // persisted copy exists, the gamelist route reports 503 until a later refresh succeeds.
   async start(): Promise<void> {
-    await mkdir(this.config.dataDir, { recursive: true });
-    await this.loadFromDisk();
+    await this.loadPersisted();
 
     if (!this.snapshot) {
       await this.refresh().catch((error) => {
@@ -95,14 +115,17 @@ export class GamelistCache {
   }
 
   stop(): void {
+    this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
   }
 
   // Self-reschedules: fast retry while there is still no snapshot, hourly once one exists.
   private scheduleNext(): void {
+    if (this.stopped) return;
     const delayMs = this.snapshot ? this.config.gamelistRefreshMinutes * 60 * 1000 : BOOT_RETRY_MS;
     this.timer = setTimeout(() => {
+      if (this.stopped) return;
       void this.refresh()
         .catch((error) => this.log.warn({ err: error }, "Scheduled gamelist refresh failed; will retry."))
         .finally(() => this.scheduleNext());
@@ -149,16 +172,18 @@ export class GamelistCache {
   }
 
   private async persist(snapshot: GamelistSnapshot): Promise<void> {
+    const gzipTmp = `${this.gzipPath}.${process.pid}.tmp`;
+    const metaTmp = `${this.metaPath}.${process.pid}.tmp`;
     try {
       // Write to temp files then rename so a crash mid-write never leaves a partial cache.
-      const gzipTmp = `${this.gzipPath}.${process.pid}.tmp`;
-      const metaTmp = `${this.metaPath}.${process.pid}.tmp`;
       const meta: PersistedMeta = { etag: snapshot.etag, count: snapshot.count, updatedAt: snapshot.updatedAt };
       await writeFile(gzipTmp, snapshot.gzipBody);
       await writeFile(metaTmp, JSON.stringify(meta), "utf8");
       await rename(gzipTmp, this.gzipPath);
       await rename(metaTmp, this.metaPath);
     } catch (error) {
+      await rm(gzipTmp, { force: true }).catch(() => {});
+      await rm(metaTmp, { force: true }).catch(() => {});
       this.log.warn({ err: error }, "Could not persist gamelist to disk; serving from memory only.");
     }
   }
@@ -168,8 +193,12 @@ export class GamelistCache {
     try {
       const [gzipBody, metaRaw] = await Promise.all([readFile(this.gzipPath), readFile(this.metaPath, "utf8")]);
       const meta = JSON.parse(metaRaw) as PersistedMeta;
-      // Sanity-check the persisted body actually decompresses before trusting it.
+      // Sanity-check the persisted body actually decompresses and matches the metadata hash before trusting it.
       await gunzipAsync(gzipBody);
+      const expectedEtag = `"${createHash("sha256").update(gzipBody).digest("hex").slice(0, 32)}"`;
+      if (meta.etag !== expectedEtag) {
+        throw new Error("Persisted gamelist etag mismatch");
+      }
       this.snapshot = {
         gzipBody,
         etag: meta.etag,

@@ -140,6 +140,7 @@ fn status_from(dto: StatusDto) -> HubcapStatus {
     }
 }
 
+#[derive(Clone)]
 pub struct HubcapClient {
     key: String,
     http: Client,
@@ -281,10 +282,8 @@ pub fn load_library(path: &Path) -> Vec<(u32, String)> {
 
 /// Caches Hubcap's library on disk.
 pub fn save_library(path: &Path, apps: &[(u32, String)]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, serde_json::to_vec(apps).map_err(io::Error::other)?)
+    let bytes = serde_json::to_vec(apps).map_err(io::Error::other)?;
+    crate::safe_path::write_atomic(path, &bytes)
 }
 
 /// Where the key is kept, beside the settings.
@@ -310,17 +309,7 @@ pub fn save_key(path: &Path, key: &str) -> io::Result<()> {
     #[cfg(windows)]
     let key =
         crate::cloud::dpapi_protect(&key).ok_or_else(|| io::Error::other("the key could not be sealed"))?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_extension("dat.tmp");
-    fs::write(&temporary, key)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
-    }
-    fs::rename(&temporary, path)
+    crate::safe_path::write_secret_file(path, &key)
 }
 
 /// Forgets the saved key.

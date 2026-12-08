@@ -57,10 +57,8 @@ Why the proxy exists:
 
 - **No upstream API key ever ships in the app.** They live only in the proxy's environment.
 - **The gamelist (~35 MB, ~246k apps) is fetched once per hour**, compacted to
-  `{ appid, name, tags }` (NSFW entries filtered, `tag:` prefixes stripped), gzipped, and
+  `{ appid, name, tags }` (optionally filtering NSFW entries when `FILTER_NSFW=true`, `tag:` prefixes stripped), gzipped, and
   served to every client from cache — clients never hit the upstream gamelist endpoint.
-- **Type/DRM is not in the bulk gamelist**, so the client enriches on demand per app via
-  `/v1/app-info/:appid` (steamtools `app-info`, cached).
 - **Requests are HMAC-signed**, so a random script without the app's embedded secret is
   rejected, and a leaked secret can be revoked by rotation.
 - **The per-app fixes are pulled from GitHub by the proxy** (via the GitHub **Contents API**,
@@ -84,13 +82,11 @@ All responses are JSON unless noted. Protected endpoints require the HMAC header
 |--------|------------------|------|-------|
 | GET    | `/v1/health`            | no   | Liveness + whether the gamelist is loaded. |
 | GET    | `/v1/gamelist`          | yes  | gzip body of `{ "games": [{ "appid", "name", "tags" }] }`. Send `If-None-Match` with the last `ETag` to get `304`. |
-| GET    | `/v1/app-info/:appid`   | yes  | steamtools per-app metadata (type, technologies incl. Denuvo, tags, reviews). Cached. Only registered while `steamtools` is enabled; limited like `/v1/lua`. |
 | GET    | `/v1/app-schema/:appid` | yes  | The app's achievement schema as a gbe_fork `achievements.json` array (icons as full CDN URLs), for the emulator-template generator. Needs `STEAM_WEB_API_KEY`; returns `[]` when unset or the app has none. |
 | GET    | `/v1/denuvo-fixes`      | yes  | `{ "fixes": [{ "appid", "lua": {name,sha,size}, "zip_parts": [{name,sha,size}] }], "manifests": [{name,sha,size}] }` — GitHub build-locked fixes, only for games that run from Steam alone (see below), and the `{depot}_{gid}.manifest` files of the builds they pin. |
 | GET    | `/v1/denuvo-fixes/file/:name` | yes | Raw bytes of one fix file (`{appid}.lua`, `{appid}.zip`, `{appid}.zip.NNN`, `{depot}_{gid}.manifest`), streamed from GitHub. |
 | GET    | `/v1/lua/:appid`        | yes  | The app's unlock Lua from the first provider that has one. 30 requests/min per client (`LUA_RATE_MAX`). |
 | GET    | `/v1/service/manifest`, `/v1/service/file/:name` | yes | Steam Service (OST) payload from GitHub. |
-| GET    | `/v1/emu/manifest`, `/v1/emu/file/:name` | yes | Emulator DLLs from GitHub (`EMU_DIRECTORY`, default `Files/dlls`). |
 | GET    | `/v1/repacks`           | yes  | `{ "repacks": [{ "appid", "sources": [{ "repacker", "link" }] }] }`. External http(s) download links; no file bytes. |
 | GET    | `/v1/depot/package/:appid` | yes | `application/zip` of the app's depot `.manifest` files plus the depot keys (an `<appid>.lua` with keyed `addappid` lines, from every provider). Streamed. `X-Depot-Source` names the upstream that served it, `X-Cache` is `MISS`/`HIT`. `?source=<name>` asks only that provider. |
 | GET    | `/v1/sources/:appid`    | yes  | `{ "sources": [{ "name", "listed", "updated" }] }` in `PROVIDER_SOURCES` order: whether each provider lists the app (`null` when it cannot say) and, where it dates its unlocks, when it last updated this one (Unix seconds). |
@@ -140,7 +136,7 @@ METHOD \n PATH_AND_QUERY \n TIMESTAMP \n NONCE
 ```
 
 - `METHOD` — upper-case (`GET`).
-- `PATH_AND_QUERY` — the request target as sent, e.g. `/v1/app-info/730` (include `?query` if present).
+- `PATH_AND_QUERY` — the request target as sent, e.g. `/v1/lua/730` (include `?query` if present).
 - `TIMESTAMP` / `NONCE` — identical to the header values.
 
 The proxy rejects the request (`401`) if the signature is invalid, the timestamp is outside
@@ -155,17 +151,17 @@ bytes:
 ```
 secret         = test-secret
 method         = GET
-pathAndQuery   = /v1/app-info/730
+pathAndQuery   = /v1/lua/730
 timestamp      = 1700000000
 nonce          = abc123def4567890
-signingString  = "GET\n/v1/app-info/730\n1700000000\nabc123def4567890"
+signingString  = "GET\n/v1/lua/730\n1700000000\nabc123def4567890"
 signature      = l+/pk0jM9UXgbgGYkAfnE+IS3yJ51BvqxMv8MMoY5cs=
 ```
 
 Reference implementation and a live tester: [`scripts/sign.mjs`](scripts/sign.mjs).
 
 ```bash
-DRYDOCK_HMAC_SECRET=yoursecret node scripts/sign.mjs GET /v1/app-info/730 http://localhost:8080 --send
+DRYDOCK_HMAC_SECRET=yoursecret node scripts/sign.mjs GET /v1/lua/730 http://localhost:8080 --send
 ```
 
 ## Discord login
@@ -226,7 +222,7 @@ The gamelist cache is stored in the `gamelist-data` volume, so restarts serve da
 immediately. Put the container behind a TLS reverse proxy — see `Caddyfile.example`. Keep the
 Node service off the public internet (the compose file binds it to `127.0.0.1`).
 
-### Local (Node 20+)
+### Local (Node 24+)
 
 ```bash
 npm install

@@ -20,7 +20,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -48,7 +48,7 @@ pub struct Session {
 impl Session {
     #[must_use]
     pub fn is_expired(&self) -> bool {
-        self.expires_at <= now()
+        self.expires_at <= crate::proxy::proxy_now_or_local()
     }
 }
 
@@ -56,12 +56,6 @@ impl Session {
 static CURRENT: RwLock<Option<Session>> = RwLock::new(None);
 /// Set when the proxy answered that a login is required, for the interface to pick up.
 static LOGIN_REQUIRED: AtomicBool = AtomicBool::new(false);
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs())
-}
 
 fn set_current(session: Option<Session>) {
     *CURRENT.write().unwrap_or_else(std::sync::PoisonError::into_inner) = session;
@@ -118,20 +112,8 @@ pub fn load_session(path: &Path) -> Option<Session> {
 pub fn save_session(path: &Path, session: &Session) -> io::Result<()> {
     set_session(session);
     remove_retired(path);
-    let Some(bytes) = seal(session) else {
-        return Ok(());
-    };
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_extension("dat.tmp");
-    fs::write(&temporary, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
-    }
-    fs::rename(&temporary, path)
+    let bytes = seal(session).ok_or_else(|| io::Error::other("the session could not be sealed"))?;
+    crate::safe_path::write_secret_file(path, &bytes)
 }
 
 /// Signs out: forgets the saved session and stops sending it.
@@ -346,6 +328,8 @@ mod tests {
 
     #[test]
     fn a_saved_session_comes_back_sealed_and_an_expired_one_does_not() {
+        let _clock = crate::proxy::lock_clock_for_test();
+        let now = crate::proxy::proxy_now_or_local();
         let directory = tempfile::tempdir().expect("tempdir");
         let path = session_path(directory.path());
         let retired = directory.path().join(RETIRED_SESSION_FILE);
@@ -354,7 +338,7 @@ mod tests {
             token: "dl1.a.b".into(),
             user_id: "4242".into(),
             user_name: "Marco".into(),
-            expires_at: now() + 3600,
+            expires_at: now + 3600,
         };
         save_session(&path, &session).expect("save");
         assert!(!retired.exists(), "the plain file of an earlier build is removed");
@@ -372,7 +356,7 @@ mod tests {
         save_session(
             &path,
             &Session {
-                expires_at: now() - 1,
+                expires_at: now - 1,
                 ..session
             },
         )
@@ -387,5 +371,21 @@ mod tests {
             None,
             "a foreign or broken file opens nothing"
         );
+    }
+
+    #[test]
+    fn session_expiry_uses_proxy_clock_offset() {
+        let clock = crate::proxy::lock_clock_for_test();
+        let local_now = crate::proxy::proxy_now_or_local();
+        // Local clock is 10 days ahead of the proxy (`CLOCK_OFFSET = -10 days`), while the
+        // proxy-issued session expires 7 days from the proxy's current time (i.e. local_now - 3 days).
+        crate::proxy::set_clock_offset_for_test(&clock, -10 * 86_400);
+        let session = Session {
+            token: "dl1.a.b".into(),
+            user_id: "4242".into(),
+            user_name: "Marco".into(),
+            expires_at: local_now - 3 * 86_400,
+        };
+        assert!(!session.is_expired());
     }
 }

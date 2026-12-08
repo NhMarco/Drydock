@@ -134,17 +134,21 @@ export function registerDiscordAuthRoutes(
     `http://127.0.0.1:${port}/discord-login?${new URLSearchParams(query).toString()}`;
 
   /** Whether login exists and is required, and who is logged in — what the app shows. */
-  app.get("/v1/auth/session", { preHandler: loginAuthHook }, async (req) => ({
-    login: { available, required: config.requireLogin },
-    user: req.drydockUser
-      ? { id: req.drydockUser.id, name: req.drydockUser.name, expires_at: req.drydockUser.expiresAt }
-      : null,
-  }));
+  app.get("/v1/auth/session", { preHandler: loginAuthHook }, async (req, reply) => {
+    reply.header("Cache-Control", "no-store");
+    return {
+      login: { available, required: config.requireLogin },
+      user: req.drydockUser
+        ? { id: req.drydockUser.id, name: req.drydockUser.name, expires_at: req.drydockUser.expiresAt }
+        : null,
+    };
+  });
 
   app.get<{ Querystring: { port?: string; state?: string } }>(
     "/v1/auth/discord/login",
     { config: authLimit },
     async (req, reply) => {
+      reply.header("Cache-Control", "no-store");
       if (!available) return page(reply, 503, "Login unavailable", "Discord login is not set up on this server.");
       const port = Number.parseInt(req.query.port ?? "", 10);
       const state = req.query.state ?? "";
@@ -170,6 +174,7 @@ export function registerDiscordAuthRoutes(
     "/v1/auth/discord/callback",
     { config: authLimit },
     async (req, reply) => {
+      reply.header("Cache-Control", "no-store");
       const state = req.query.state ?? "";
       const login = STATE_PATTERN.test(state) ? pending.take(state) : undefined;
       if (!login) return page(reply, 400, "Login expired", "This login is no longer valid. Start it again from the app.");
@@ -191,12 +196,16 @@ export function registerDiscordAuthRoutes(
       const ttlSeconds = config.sessionTtlDays * 24 * 60 * 60;
       const token = issueSession({ id: user.id, name }, config.sessionSecrets, ttlSeconds);
       const ticket = randomBytes(32).toString("base64url");
-      tickets.set(ticket, {
+      const stored = tickets.set(ticket, {
         token,
         state,
         user: { id: user.id, name },
         expiresAt: Math.floor(Date.now() / 1000) + ttlSeconds,
       });
+      if (!stored) {
+        req.log.warn({ discordId: user.id }, "Discord login ticket store is full.");
+        return reply.redirect(backToApp(login.port, { state, error: "discord" }), 302);
+      }
       req.log.info({ discordId: user.id, name }, "Discord login.");
       return reply.redirect(backToApp(login.port, { state, ticket }), 302);
     },
@@ -206,6 +215,7 @@ export function registerDiscordAuthRoutes(
     "/v1/auth/discord/redeem",
     { preHandler: loginAuthHook, config: authLimit },
     async (req, reply) => {
+      reply.header("Cache-Control", "no-store");
       const ticket = req.query.ticket ?? "";
       const entry = TICKET_PATTERN.test(ticket) ? tickets.take(ticket) : undefined;
       if (!entry || entry.state !== req.query.state) return reply.code(404).send({ error: "unknown_ticket" });

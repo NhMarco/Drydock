@@ -15,6 +15,7 @@ import type { FastifyBaseLogger } from "fastify";
 import type { Config } from "./config.js";
 import type { ContentEntry, GitHubClient } from "./github.js";
 import type { LauncherIndex } from "./launcherCheck.js";
+import { TtlCache } from "./ttlCache.js";
 
 export interface FixFileRef {
   name: string;
@@ -33,7 +34,6 @@ interface CachedFixes {
   fixes: DenuvoFixEntry[];
   manifests: FixFileRef[];
   byName: Map<string, FixFileRef>; // download whitelist: every servable fix file name
-  expiresAt: number;
 }
 
 function parseU32(value: string): number | null {
@@ -116,55 +116,47 @@ export function resolveManifests(entries: ContentEntry[]): FixFileRef[] {
 }
 
 export class DenuvoFixesCache {
-  private cached: CachedFixes | null = null;
-  private inflight: Promise<CachedFixes> | null = null;
+  private readonly cache: TtlCache<CachedFixes>;
 
   constructor(
     private readonly config: Config,
     private readonly github: GitHubClient,
     private readonly log: FastifyBaseLogger,
     private readonly launchers: LauncherIndex,
-  ) {}
+  ) {
+    this.cache = new TtlCache(
+      async () => ({
+        value: await this.build(),
+        ttlMs: this.config.fixesManifestTtlSeconds * 1000,
+      }),
+      (error) => {
+        this.log.warn({ err: error }, "Denuvo-fixes manifest refresh failed; serving previous copy.");
+      },
+    );
+  }
 
   /** The fixes that may be offered: complete, and for a game that runs from Steam alone. */
   async getFixes(): Promise<DenuvoFixEntry[]> {
-    const { fixes } = await this.load();
+    const [{ fixes }] = await Promise.all([
+      this.cache.get(),
+      this.launchers.ready?.() ?? Promise.resolve(),
+    ]);
     void this.launchers.check(fixes.map((fix) => fix.appid));
     return fixes.filter((fix) => this.launchers.allows(fix.appid));
   }
 
   async getManifests(): Promise<FixFileRef[]> {
-    return (await this.load()).manifests;
+    return (await this.cache.get()).manifests;
   }
 
   async resolveFile(name: string): Promise<FixFileRef | undefined> {
     const role = classifyFixFile(name);
-    if (!role || (role.kind !== "manifest" && !this.launchers.allows(role.appId))) return undefined;
-    return (await this.load()).byName.get(name.toLowerCase());
-  }
-
-  private async load(): Promise<CachedFixes> {
-    const now = Date.now();
-    if (this.cached && this.cached.expiresAt > now) return this.cached;
-    if (this.inflight) return this.inflight;
-
-    this.inflight = this.build()
-      .then((built) => {
-        this.cached = built;
-        return built;
-      })
-      .catch((error) => {
-        if (this.cached) {
-          this.log.warn({ err: error }, "Denuvo-fixes manifest refresh failed; serving previous copy.");
-          return this.cached;
-        }
-        throw error;
-      })
-      .finally(() => {
-        this.inflight = null;
-      });
-
-    return this.inflight;
+    if (!role) return undefined;
+    if (role.kind !== "manifest") {
+      await (this.launchers.ready?.() ?? Promise.resolve());
+      if (!this.launchers.allows(role.appId)) return undefined;
+    }
+    return (await this.cache.get()).byName.get(name.toLowerCase());
   }
 
   private async build(): Promise<CachedFixes> {
@@ -178,6 +170,6 @@ export class DenuvoFixesCache {
     }
     for (const manifest of manifests) byName.set(manifest.name.toLowerCase(), manifest);
     this.log.info({ count: fixes.length, manifests: manifests.length }, "Denuvo-fixes manifest built.");
-    return { fixes, manifests, byName, expiresAt: Date.now() + this.config.fixesManifestTtlSeconds * 1000 };
+    return { fixes, manifests, byName };
   }
 }

@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { createHmac, randomBytes } from "node:crypto";
 import Fastify, { type FastifyInstance } from "fastify";
 import type { Config } from "./config.js";
-import { attachSession, clientKey, createAuthHook } from "./auth.js";
+import { attachSession, clientKey, createAuthHook, redactAuthUrl } from "./auth.js";
 import { registerDiscordAuthRoutes, type DiscordApi } from "./discordAuth.js";
 import { buildSigningString } from "./hmac.js";
 import { issueSession, verifySession } from "./session.js";
@@ -269,4 +269,59 @@ test("a chosen source is the only provider asked, and an unknown one is refused"
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("banned accounts get 403 even when REQUIRE_LOGIN=false", async () => {
+  const server = app(config({ requireLogin: false }));
+  try {
+    const bannedToken = issueSession({ id: "666", name: "troll" }, [SESSION], 3600);
+    const response = await server.inject({
+      url: "/v1/protected",
+      headers: { ...signed("/v1/protected"), authorization: `Bearer ${bannedToken}` },
+    });
+    assert.equal(response.statusCode, 403);
+    assert.equal(response.json().error, "banned");
+  } finally {
+    await server.close();
+  }
+});
+
+test("auth endpoints send Cache-Control: no-store", async () => {
+  const server = app(config());
+  try {
+    const state = randomBytes(32).toString("base64url");
+    const loginRes = await server.inject({ url: `/v1/auth/discord/login?port=50127&state=${state}` });
+    assert.equal(loginRes.headers["cache-control"], "no-store");
+
+    const callbackRes = await server.inject({ url: `/v1/auth/discord/callback?code=good&state=${state}` });
+    assert.equal(callbackRes.headers["cache-control"], "no-store");
+    const ticket = new URL(callbackRes.headers.location as string).searchParams.get("ticket");
+
+    const redeemPath = `/v1/auth/discord/redeem?ticket=${ticket}&state=${state}`;
+    const redeemRes = await server.inject({ url: redeemPath, headers: signed(redeemPath) });
+    assert.equal(redeemRes.headers["cache-control"], "no-store");
+
+    const sessionRes = await server.inject({
+      url: "/v1/auth/session",
+      headers: { ...signed("/v1/auth/session"), authorization: `Bearer ${redeemRes.json().token}` },
+    });
+    assert.equal(sessionRes.headers["cache-control"], "no-store");
+  } finally {
+    await server.close();
+  }
+});
+
+test("redactAuthUrl masks sensitive query parameters while keeping benign ones", () => {
+  const callback = redactAuthUrl("/v1/auth/discord/callback?code=oauth-secret&state=csrf-token");
+  assert.ok(!callback.includes("oauth-secret"));
+  assert.ok(!callback.includes("csrf-token"));
+  assert.ok(callback.includes("code=%5BREDACTED%5D"));
+
+  const mixed = redactAuthUrl("/v1/lua/730?source=ryu&key=steam-key&ticket=one-time&token=abc&secret=xyz");
+  assert.ok(mixed.includes("source=ryu"));
+  assert.ok(!mixed.includes("steam-key"));
+  assert.ok(!mixed.includes("one-time"));
+  assert.ok(!mixed.includes("abc"));
+  assert.ok(!mixed.includes("xyz"));
+});
+
 

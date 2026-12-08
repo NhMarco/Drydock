@@ -23,7 +23,20 @@ const VZIP_FOOTER: u16 = 0x767A; // "zv"
 const VSZ_HEADER_LEN: usize = 8;
 const VSZ_FOOTER_LEN: usize = 15;
 /// Steam cuts depot files into chunks of at most 1 MiB; a container claiming far more is broken.
-const MAXIMUM_CHUNK_BYTES: u32 = 16 * 1024 * 1024;
+pub(crate) const MAXIMUM_CHUNK_BYTES: u32 = 16 * 1024 * 1024;
+
+pub(crate) fn read_bounded<R: Read>(reader: R, max_bytes: usize, hint: u64) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(crate::safe_path::capacity_hint(hint).min(max_bytes));
+    let cap = (max_bytes as u64).saturating_add(1);
+    reader
+        .take(cap)
+        .read_to_end(&mut out)
+        .map_err(|error| error.to_string())?;
+    if out.len() > max_bytes {
+        return Err(format!("payload exceeds maximum size of {max_bytes} bytes"));
+    }
+    Ok(out)
+}
 
 #[derive(Debug, Error)]
 pub enum ChunkError {
@@ -31,12 +44,14 @@ pub enum ChunkError {
     TooShort,
     #[error("AES decryption failed: {0}")]
     Decrypt(&'static str),
-    #[error("unrecognized chunk compression header")]
-    UnknownCompression,
     #[error("VZip container is malformed: {0}")]
     Vzip(&'static str),
+    #[error("VSZ container is malformed: {0}")]
+    Vsz(&'static str),
     #[error("LZMA decode failed: {0}")]
     Lzma(String),
+    #[error("zstd decode failed: {0}")]
+    Zstd(String),
     #[error("deflate/zip decode failed: {0}")]
     Inflate(String),
     #[error("chunk checksum mismatch (expected {expected:08x}, got {actual:08x})")]
@@ -80,16 +95,21 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, ChunkError> {
 /// Decodes a Valve "VSZ" container: `VSZ` + version + u32, a **zstd** frame, and a 15-byte footer.
 fn vsz_decompress(data: &[u8]) -> Result<Vec<u8>, ChunkError> {
     if data.len() < VSZ_HEADER_LEN + VSZ_FOOTER_LEN {
-        return Err(ChunkError::Vzip("VSZ too short"));
+        return Err(ChunkError::Vsz("too short"));
     }
     let footer = &data[data.len() - VSZ_FOOTER_LEN..];
     if &footer[12..15] != b"zsv" {
-        return Err(ChunkError::Vzip("bad VSZ footer"));
+        return Err(ChunkError::Vsz("bad footer"));
+    }
+    let declared_size = u64::from_le_bytes(footer[4..12].try_into().unwrap_or([0; 8]));
+    if declared_size > u64::from(MAXIMUM_CHUNK_BYTES) {
+        return Err(ChunkError::Vsz("declared size too large"));
     }
     // The zstd frame sits between the fixed header and footer; it is exactly one self-contained
     // frame, so a plain streaming decode reads it to completion.
     let frame = &data[VSZ_HEADER_LEN..data.len() - VSZ_FOOTER_LEN];
-    zstd::stream::decode_all(frame).map_err(|e| ChunkError::Lzma(format!("zstd: {e}")))
+    let decoder = zstd::stream::read::Decoder::new(frame).map_err(|e| ChunkError::Zstd(e.to_string()))?;
+    read_bounded(decoder, MAXIMUM_CHUNK_BYTES as usize, declared_size).map_err(ChunkError::Zstd)
 }
 
 /// Decodes a Valve "VZip" container: `VZ` + version `a` + u32 timestamp, then 5 LZMA property
@@ -118,7 +138,7 @@ fn vzip_decompress(data: &[u8]) -> Result<Vec<u8>, ChunkError> {
 
     // Depot chunks are mostly already-compressed game data, which makes LZMA decoding the slowest
     // step of a download by far; `lzma-rust2` decodes it about twice as fast as `lzma-rs` did.
-    let mut reader = lzma_rust2::LzmaReader::new_with_props(
+    let reader = lzma_rust2::LzmaReader::new_with_props(
         stream,
         u64::from(output_size),
         properties,
@@ -126,11 +146,7 @@ fn vzip_decompress(data: &[u8]) -> Result<Vec<u8>, ChunkError> {
         None,
     )
     .map_err(|e| ChunkError::Lzma(e.to_string()))?;
-    let mut out = Vec::with_capacity(output_size as usize);
-    reader
-        .read_to_end(&mut out)
-        .map_err(|e| ChunkError::Lzma(e.to_string()))?;
-    Ok(out)
+    read_bounded(reader, MAXIMUM_CHUNK_BYTES as usize, u64::from(output_size)).map_err(ChunkError::Lzma)
 }
 
 /// Unzips the single stored/deflated entry of a chunk that Steam delivered as a ZIP archive.
@@ -140,28 +156,36 @@ fn zip_single_entry(data: &[u8]) -> Result<Vec<u8>, ChunkError> {
     if archive.is_empty() {
         return Err(ChunkError::Inflate("empty zip".into()));
     }
-    let mut file = archive
+    let file = archive
         .by_index(0)
         .map_err(|e| ChunkError::Inflate(e.to_string()))?;
-    let mut out = Vec::with_capacity(file.size() as usize);
-    file.read_to_end(&mut out)
-        .map_err(|e| ChunkError::Inflate(e.to_string()))?;
-    Ok(out)
+    if file.size() > u64::from(MAXIMUM_CHUNK_BYTES) {
+        return Err(ChunkError::Inflate(format!(
+            "declared zip entry size {} exceeds maximum {}",
+            file.size(),
+            MAXIMUM_CHUNK_BYTES
+        )));
+    }
+    let hint = file.size();
+    read_bounded(file, MAXIMUM_CHUNK_BYTES as usize, hint).map_err(ChunkError::Inflate)
 }
 
 /// Inflates a raw zlib/deflate stream.
 fn inflate(data: &[u8]) -> Result<Vec<u8>, ChunkError> {
-    let mut out = Vec::new();
-    let mut decoder = flate2::read::ZlibDecoder::new(data);
-    if decoder.read_to_end(&mut out).is_ok() {
+    if let Ok(out) = read_bounded(
+        flate2::read::ZlibDecoder::new(data),
+        MAXIMUM_CHUNK_BYTES as usize,
+        0,
+    ) {
         return Ok(out);
     }
     // Some streams are raw deflate without the zlib wrapper.
-    out.clear();
-    let mut raw = flate2::read::DeflateDecoder::new(data);
-    raw.read_to_end(&mut out)
-        .map_err(|e| ChunkError::Inflate(e.to_string()))?;
-    Ok(out)
+    read_bounded(
+        flate2::read::DeflateDecoder::new(data),
+        MAXIMUM_CHUNK_BYTES as usize,
+        0,
+    )
+    .map_err(ChunkError::Inflate)
 }
 
 /// The chunk checksum Steam stores in the manifest (`ChunkData.crc`). This is SteamKit2's
@@ -349,5 +373,54 @@ mod tests {
         encoder.write_all(&raw).unwrap();
         let compressed = encoder.finish().unwrap();
         assert_eq!(decompress(&compressed).unwrap(), raw);
+    }
+
+    #[test]
+    fn oversize_bombs_are_rejected_across_formats() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+
+        let zeros = vec![0u8; (MAXIMUM_CHUNK_BYTES as usize) + 64 * 1024];
+
+        // 1. Zlib bomb exceeding MAXIMUM_CHUNK_BYTES
+        let mut zlib = ZlibEncoder::new(Vec::new(), Compression::best());
+        zlib.write_all(&zeros).unwrap();
+        let zlib_bytes = zlib.finish().unwrap();
+        assert!(matches!(decompress(&zlib_bytes), Err(ChunkError::Inflate(_))));
+
+        // 2. Zip entry exceeding MAXIMUM_CHUNK_BYTES
+        let mut zip_buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut zip_buf);
+            writer
+                .start_file("chunk", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(&zeros).unwrap();
+            writer.finish().unwrap();
+        }
+        assert!(matches!(
+            decompress(zip_buf.get_ref()),
+            Err(ChunkError::Inflate(_))
+        ));
+
+        // 3. VSZ zstd bomb claiming small size in footer while decompressing > limit
+        let frame = zstd::bulk::compress(&zeros, 1).unwrap();
+        let mut vsz = b"VSZa".to_vec();
+        vsz.extend_from_slice(&0u32.to_le_bytes());
+        vsz.extend_from_slice(&frame);
+        vsz.extend_from_slice(&0u32.to_le_bytes());
+        vsz.extend_from_slice(&128u64.to_le_bytes());
+        vsz.extend_from_slice(b"zsv");
+        assert!(matches!(decompress(&vsz), Err(ChunkError::Zstd(_))));
+
+        // 4. VSZ claiming > MAXIMUM_CHUNK_BYTES in footer fails immediately
+        let mut vsz_declared = b"VSZa".to_vec();
+        vsz_declared.extend_from_slice(&0u32.to_le_bytes());
+        vsz_declared.extend_from_slice(&zstd::bulk::compress(b"hi", 1).unwrap());
+        vsz_declared.extend_from_slice(&0u32.to_le_bytes());
+        vsz_declared.extend_from_slice(&(u64::from(MAXIMUM_CHUNK_BYTES) + 1).to_le_bytes());
+        vsz_declared.extend_from_slice(b"zsv");
+        assert!(matches!(decompress(&vsz_declared), Err(ChunkError::Vsz(_))));
     }
 }

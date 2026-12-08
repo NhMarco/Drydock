@@ -91,7 +91,10 @@ fn resolve(env_var: &str, user_value: &str, build_default: Option<&'static str>)
 /// Base URL of the Drydock proxy, origin only (`https://proxy.example`), trailing slash stripped.
 #[must_use]
 pub fn proxy_base_url() -> Option<String> {
-    proxy_base_url_with_source().0.map(|value| normalize_base(&value))
+    proxy_base_url_with_source()
+        .0
+        .map(|value| normalize_base(&value))
+        .filter(|value| is_valid_proxy_base_url(value))
 }
 
 #[must_use]
@@ -175,12 +178,42 @@ pub fn is_valid_repository(value: &str) -> bool {
     };
     let ok = |part: &str| {
         !part.is_empty()
+            && part != "."
+            && part != ".."
             && part.len() <= 100
             && part
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
     };
     ok(owner) && ok(repo)
+}
+
+/// Accepts only origin-only proxy URLs: `https://…` for remote hosts, or `http://` restricted
+/// to loopback addresses for local development.
+#[must_use]
+pub fn is_valid_proxy_base_url(value: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(value) else {
+        return false;
+    };
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.path(), "" | "/")
+    {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.is_empty() {
+        return false;
+    }
+    match url.scheme() {
+        "https" => true,
+        "http" => matches!(host, "localhost" | "127.0.0.1" | "[::1]"),
+        _ => false,
+    }
 }
 
 fn normalize_base(value: &str) -> String {
@@ -246,10 +279,15 @@ pub fn describe() -> Vec<ConfigEntry> {
     ]
 }
 
-/// Shows only enough of a secret to tell two apart, never enough to use one.
+/// Shows only enough of a secret to tell two apart, never enough to use one. Short secrets are
+/// hidden completely so a 4–8 char password/token never leaks in full.
 fn redact(secret: &str) -> String {
+    let count = secret.chars().count();
+    if count <= 8 {
+        return format!("(redacted, {count} chars)");
+    }
     let visible: String = secret.chars().take(4).collect();
-    format!("{visible}… ({} chars)", secret.chars().count())
+    format!("{visible}… ({count} chars)")
 }
 
 #[cfg(test)]
@@ -370,6 +408,10 @@ mod tests {
         assert!(!is_valid_repository("owner/"));
         assert!(!is_valid_repository("owner/repo/extra"));
         assert!(!is_valid_repository("owner/repo;rm -rf"));
+        assert!(!is_valid_repository("owner/.."));
+        assert!(!is_valid_repository("../repo"));
+        assert!(!is_valid_repository("./repo"));
+        assert!(!is_valid_repository("owner/."));
         assert!(!is_valid_repository("https://github.com/owner/repo"));
     }
 
@@ -386,6 +428,29 @@ mod tests {
             "the rest must never be printed: {shown}"
         );
         assert!(shown.contains("16 chars"));
+
+        let short = redact("pw123456");
+        assert!(
+            !short.contains("pw"),
+            "short secrets must not expose any prefix: {short}"
+        );
+        assert!(short.contains("(redacted, 8 chars)"));
+    }
+
+    #[test]
+    fn proxy_base_url_validation_requires_https_or_loopback_origin_only() {
+        assert!(is_valid_proxy_base_url("https://proxy.example"));
+        assert!(is_valid_proxy_base_url("https://proxy.example:8443/"));
+        assert!(is_valid_proxy_base_url("http://localhost:8787"));
+        assert!(is_valid_proxy_base_url("http://127.0.0.1:8787"));
+        assert!(is_valid_proxy_base_url("http://[::1]:8787"));
+
+        assert!(!is_valid_proxy_base_url("http://proxy.example"));
+        assert!(!is_valid_proxy_base_url("https://user:pass@proxy.example"));
+        assert!(!is_valid_proxy_base_url("https://proxy.example/subpath"));
+        assert!(!is_valid_proxy_base_url("https://proxy.example/?q=1"));
+        assert!(!is_valid_proxy_base_url("https://proxy.example/#frag"));
+        assert!(!is_valid_proxy_base_url("ftp://proxy.example"));
     }
 
     #[test]

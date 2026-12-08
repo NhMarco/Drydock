@@ -3,7 +3,7 @@
 
 import type { Config } from "./config.js";
 import type { RawStream } from "./depotbox.js";
-import { type Deadline, fetchWithDeadline, readBody, streamBody } from "./http.js";
+import { type Deadline, fetchWithDeadline, readBody, releaseResponse, streamBody } from "./http.js";
 
 export class UpstreamError extends Error {
   constructor(
@@ -49,8 +49,11 @@ export class SteamToolsClient {
       `${this.config.upstreamBase}/api/gamelist`,
       this.config.gamelistTimeoutMs,
     );
-    if (!response.ok) throw new UpstreamError(response.status, `Gamelist upstream returned ${response.status}.`);
-    return await readBody(response.text(), UPSTREAM);
+    if (!response.ok) {
+      await releaseResponse(response);
+      throw new UpstreamError(response.status, `Gamelist upstream returned ${response.status}.`);
+    }
+    return await readBody(response.text(), UPSTREAM, response);
   }
 
   async fetchLua(appid: string): Promise<LuaResult> {
@@ -59,10 +62,11 @@ export class SteamToolsClient {
       this.config.upstreamTimeoutMs,
     );
     if (!response.ok) {
+      await releaseResponse(response);
       throw new UpstreamError(response.status, `Lua upstream returned ${response.status} for AppID ${appid}.`);
     }
     const contentType = response.headers.get("content-type") ?? "text/plain; charset=utf-8";
-    return { appid, body: await readBody(response.text(), UPSTREAM), contentType };
+    return { appid, body: await readBody(response.text(), UPSTREAM, response), contentType };
   }
 
   // Opens a streaming download of the per-app manifest package (a ZIP of all `.manifest` files plus
@@ -74,6 +78,7 @@ export class SteamToolsClient {
       this.config.depotPackageTimeoutMs,
     );
     if (!response.ok || !response.body) {
+      await releaseResponse(response);
       throw new UpstreamError(
         response.ok ? 502 : response.status,
         `Manifest upstream returned ${response.status} for AppID ${appid}.`,
@@ -85,19 +90,5 @@ export class SteamToolsClient {
       contentLength: lengthHeader ? Number(lengthHeader) : null,
       contentType: response.headers.get("content-type") ?? "application/zip",
     };
-  }
-
-  // Per-app metadata (name, app_type, technologies incl. Denuvo, tags, reviews). Used to
-  // enrich the flat catalog on demand for the app the user opened.
-  async fetchAppInfo(appid: string): Promise<{ body: string; contentType: string }> {
-    const response = await this.fetchWithTimeout(
-      `${this.config.upstreamBase}/api/app-info?appid=${appid}`,
-      this.config.upstreamTimeoutMs,
-    );
-    if (!response.ok) {
-      throw new UpstreamError(response.status, `App-info upstream returned ${response.status} for AppID ${appid}.`);
-    }
-    const contentType = response.headers.get("content-type") ?? "application/json; charset=utf-8";
-    return { body: await readBody(response.text(), UPSTREAM), contentType };
   }
 }

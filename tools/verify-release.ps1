@@ -21,7 +21,8 @@ function Invoke-DrydockCli([string]$Argument, [string]$Name) {
             -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr
         [string]$errorText = ""
         if (Test-Path $stderr) {
-            $errorText = Get-Content -Raw $stderr
+            $rawErr = Get-Content -Raw $stderr
+            if ($null -ne $rawErr) { $errorText = $rawErr }
         }
         if ($process.ExitCode -ne 0) {
             throw "Drydock $Argument failed with exit code $($process.ExitCode): $errorText"
@@ -29,7 +30,9 @@ function Invoke-DrydockCli([string]$Argument, [string]$Name) {
         if (-not [string]::IsNullOrWhiteSpace($errorText)) {
             throw "Drydock $Argument wrote to stderr: $errorText"
         }
-        return (Get-Content -Raw $stdout).Trim()
+        $rawOut = Get-Content -Raw $stdout
+        if ($null -eq $rawOut) { return "" }
+        return $rawOut.Trim()
     }
     finally {
         Remove-Item -LiteralPath $stdout, $stderr -Force -ErrorAction SilentlyContinue
@@ -37,14 +40,18 @@ function Invoke-DrydockCli([string]$Argument, [string]$Name) {
 }
 
 Push-Location $root
+$previousReleaseVersion = $env:DRYDOCK_RELEASE_VERSION
 try {
+    if ($ExpectedVersion) {
+        $env:DRYDOCK_RELEASE_VERSION = $ExpectedVersion
+    }
     Invoke-Cargo -CargoArguments @("fmt", "--all", "--check")
     Invoke-Cargo -CargoArguments @("test", "--workspace", "--locked")
     Invoke-Cargo -CargoArguments @("clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings")
     Invoke-Cargo -CargoArguments @("build", "--locked", "--release", "-p", "drydock-desktop")
 
     $selfTest = Invoke-DrydockCli "--self-test" "self-test"
-    if ($selfTest -notmatch "Drydock self-test passed") {
+    if ($selfTest -notmatch "self-test passed") {
         throw "The packaged self-test did not report success: $selfTest"
     }
     $version = Invoke-DrydockCli "--version" "version"
@@ -66,5 +73,10 @@ try {
     } | Format-List
 }
 finally {
+    if ($null -eq $previousReleaseVersion) {
+        Remove-Item Env:DRYDOCK_RELEASE_VERSION -ErrorAction SilentlyContinue
+    } else {
+        $env:DRYDOCK_RELEASE_VERSION = $previousReleaseVersion
+    }
     Pop-Location
 }

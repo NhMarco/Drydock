@@ -380,10 +380,24 @@ fn windows_resources(workspace: &Path, brand: Option<&Path>, spec: Option<&Spec>
         .map(|directory| directory.join("app-icon.ico"))
         .filter(|path| path.is_file())
         .unwrap_or_else(|| workspace.join("assets/app-icon.ico"));
+    println!("cargo:rerun-if-env-changed=DRYDOCK_RELEASE_VERSION");
+    let raw_version = std::env::var("DRYDOCK_RELEASE_VERSION")
+        .ok()
+        .map(|value| value.trim().trim_start_matches('v').to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+
     let mut resource = winres::WindowsResource::new();
     resource.set("ProductName", &name);
     resource.set("FileDescription", &description);
     resource.set("LegalCopyright", "Drydock contributors");
+    resource.set("FileVersion", &raw_version);
+    resource.set("ProductVersion", &raw_version);
+    if let Some((major, minor, patch)) = parse_semver_triplet(&raw_version) {
+        let packed = (u64::from(major) << 48) | (u64::from(minor) << 32) | (u64::from(patch) << 16);
+        resource.set_version_info(winres::VersionInfo::FILEVERSION, packed);
+        resource.set_version_info(winres::VersionInfo::PRODUCTVERSION, packed);
+    }
     if let Some(developer) = spec.and_then(|spec| spec.developer.as_deref()) {
         resource.set("CompanyName", developer);
     }
@@ -391,4 +405,14 @@ fn windows_resources(workspace: &Path, brand: Option<&Path>, spec: Option<&Spec>
     if let Err(error) = resource.compile() {
         println!("cargo:warning=Windows resources could not be embedded: {error}");
     }
+}
+
+#[cfg(windows)]
+fn parse_semver_triplet(version: &str) -> Option<(u16, u16, u16)> {
+    let core = version.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u16>().ok()?;
+    let minor = parts.next()?.parse::<u16>().ok()?;
+    let patch = parts.next()?.parse::<u16>().ok()?;
+    Some((major, minor, patch))
 }

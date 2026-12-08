@@ -13,9 +13,14 @@ import { Readable } from "node:stream";
 import type { FastifyInstance, preHandlerHookHandler } from "fastify";
 import type { Config } from "../config.js";
 import type { FileCache } from "../fileCache.js";
+import { fetchWithDeadline, readBody, type Deadline } from "../http.js";
+import { isValidAppId } from "../appId.js";
 
-const APPID_PATTERN = /^[1-9][0-9]{0,7}$/;
 const SCHEMA_CONTENT_TYPE = "application/json; charset=utf-8";
+const SCHEMA_DEADLINE: Deadline = {
+  label: "Steam Web API",
+  error: (_status, message) => new Error(message),
+};
 
 export function registerSchemaRoute(
   app: FastifyInstance,
@@ -23,12 +28,14 @@ export function registerSchemaRoute(
   fileCache: FileCache,
   authHook: preHandlerHookHandler,
 ): void {
+  const inFlight = new Map<string, Promise<string | null>>();
+
   app.get<{ Params: { appid: string } }>(
     "/v1/app-schema/:appid",
     { preHandler: authHook },
     async (req, reply) => {
       const { appid } = req.params;
-      if (!APPID_PATTERN.test(appid)) return reply.code(400).send({ error: "invalid_appid" });
+      if (!isValidAppId(appid)) return reply.code(400).send({ error: "invalid_appid" });
 
       // An uncached empty list (no key, upstream failure) — never stored, so it retries next time.
       const emptyUncached = () =>
@@ -55,61 +62,61 @@ export function registerSchemaRoute(
         return cdn + raw + (raw.endsWith(".jpg") ? "" : ".jpg");
       };
 
-      try {
-        const url =
-          "https://api.steampowered.com/ISteamUserStats/GetSchemaForGame/v2/" +
-          `?key=${encodeURIComponent(config.steamWebApiKey)}&appid=${appid}&l=english`;
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 30_000);
-        let payload: unknown;
-        try {
-          const response = await fetch(url, { signal: controller.signal });
-          if (!response.ok) return emptyUncached();
-          payload = await response.json();
-        } finally {
-          clearTimeout(timer);
-        }
-        const stats =
-          (payload as { game?: { availableGameStats?: { achievements?: unknown[] } } })?.game
-            ?.availableGameStats?.achievements ?? [];
-        const achievements = (Array.isArray(stats) ? stats : [])
-          .filter((entry): entry is Record<string, unknown> => typeof entry === "object" && entry !== null)
-          .map((entry) => ({
-            name: String(entry.name ?? ""),
-            defaultvalue: Number(entry.defaultvalue ?? 0) || 0,
-            displayName: String(entry.displayName ?? ""),
-            hidden: Number(entry.hidden ?? 0) || 0,
-            description: String(entry.description ?? ""),
-            icon: iconUrl(entry.icon),
-            icongray: iconUrl(entry.icongray),
-          }));
-        const body = JSON.stringify(achievements, null, 4);
+      let pending = inFlight.get(appid);
+      if (!pending) {
+        pending = (async (): Promise<string | null> => {
+          try {
+            const url =
+              "https://api.steampowered.com/ISteamUserStats/GetSchemaForGame/v2/" +
+              `?key=${encodeURIComponent(config.steamWebApiKey)}&appid=${appid}&l=english`;
+            const response = await fetchWithDeadline(url, {}, 30_000, SCHEMA_DEADLINE);
+            if (!response.ok) {
+              await response.body?.cancel().catch(() => {});
+              return null;
+            }
+            const payload = await readBody(response.json(), SCHEMA_DEADLINE, response);
+            const stats =
+              (payload as { game?: { availableGameStats?: { achievements?: unknown[] } } })?.game
+                ?.availableGameStats?.achievements ?? [];
+            const achievements = (Array.isArray(stats) ? stats : [])
+              .filter((entry): entry is Record<string, unknown> => typeof entry === "object" && entry !== null)
+              .map((entry) => ({
+                name: String(entry.name ?? ""),
+                defaultvalue: Number(entry.defaultvalue ?? 0) || 0,
+                displayName: String(entry.displayName ?? ""),
+                hidden: Number(entry.hidden ?? 0) || 0,
+                description: String(entry.description ?? ""),
+                icon: iconUrl(entry.icon),
+                icongray: iconUrl(entry.icongray),
+              }));
+            const body = JSON.stringify(achievements, null, 4);
 
-        // Cache the successful schema on disk and serve it back. If the cache write fails, still
-        // return the freshly built body rather than erroring.
-        //
-        // This fallback is safe here — unlike the depot/magicfiles routes, which must not retry after
-        // a failed `put` — because `body` is a complete in-memory string: a fresh `Readable.from`
-        // replays it in full, whereas a consumed upstream stream would send truncated bytes.
-        try {
-          const stored = await fileCache.put(cacheKey, Readable.from(body), SCHEMA_CONTENT_TYPE);
-          return reply
-            .code(200)
-            .header("Content-Type", stored.contentType)
-            .header("Content-Length", stored.contentLength)
-            .header("X-Cache", "MISS")
-            .send(stored.stream());
-        } catch {
-          return reply
-            .code(200)
-            .header("Content-Type", SCHEMA_CONTENT_TYPE)
-            .header("X-Cache", "MISS")
-            .send(body);
-        }
-      } catch (error) {
-        req.log.warn({ appid, err: error }, "App-schema upstream error; returning empty list.");
-        return emptyUncached();
+            if (config.fileCacheTtlSeconds > 0) {
+              // Cache the successful schema on disk once; ignore disk failures so we still serve `body`.
+              await fileCache.put(cacheKey, Readable.from(body), SCHEMA_CONTENT_TYPE).catch(() => {});
+            }
+            return body;
+          } catch (error) {
+            const message =
+              error instanceof Error
+                ? error.message.split(config.steamWebApiKey).join("[REDACTED]")
+                : "upstream error";
+            req.log.warn({ appid, message }, "App-schema upstream error; returning empty list.");
+            return null;
+          }
+        })().finally(() => {
+          inFlight.delete(appid);
+        });
+        inFlight.set(appid, pending);
       }
+
+      const body = await pending;
+      if (body === null) return emptyUncached();
+      return reply
+        .code(200)
+        .header("Content-Type", SCHEMA_CONTENT_TYPE)
+        .header("X-Cache", "MISS")
+        .send(body);
     },
   );
 }

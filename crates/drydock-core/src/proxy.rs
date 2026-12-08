@@ -47,6 +47,7 @@ const MAXIMUM_FIX_ZIP_BYTES: u64 = 100 * 1024 * 1024;
 /// The depot package ZIP bundles every depot manifest plus the key-bearing `.lua` for one app.
 const MAXIMUM_DEPOT_MANIFEST_ZIP_BYTES: u64 = 256 * 1024 * 1024;
 
+#[derive(Clone)]
 pub struct ProxyClient {
     client: Client,
     base_url: String,
@@ -92,7 +93,7 @@ impl ProxyClient {
                 tags: game.tags,
             });
         }
-        apps.sort_by_key(|app| app.name.to_lowercase());
+        apps.sort_by_cached_key(|app| app.name.to_lowercase());
         Ok(apps)
     }
 
@@ -104,7 +105,12 @@ impl ProxyClient {
     /// [`Self::download_lua`] from the one provider the user picked, or the proxy's choice.
     pub fn download_lua_from(&self, app_id: u32, source: Option<&str>) -> Result<Vec<u8>, ProxyError> {
         let path = match source {
-            Some(source) => format!("/v1/lua/{app_id}?source={source}"),
+            Some(source) => {
+                if !is_url_safe(source) {
+                    return Err(ProxyError::Signing);
+                }
+                format!("/v1/lua/{app_id}?source={source}")
+            }
             None => format!("/v1/lua/{app_id}"),
         };
         let response = self.send(&path)?;
@@ -204,7 +210,12 @@ impl ProxyClient {
             return Err(ProxyError::Cancelled);
         }
         let path = match source {
-            Some(source) => format!("/v1/depot/package/{app_id}?source={source}"),
+            Some(source) => {
+                if !is_url_safe(source) {
+                    return Err(ProxyError::Signing);
+                }
+                format!("/v1/depot/package/{app_id}?source={source}")
+            }
             None => format!("/v1/depot/package/{app_id}"),
         };
         // The upstream packages the depot on demand, which can take minutes for a large title, so
@@ -330,8 +341,18 @@ impl ProxyClient {
 
     /// Whether the proxy offers or requires a Discord login, and whom the current session (if any)
     /// belongs to — `user` is `None` when no session was sent or the proxy no longer accepts it.
+    ///
+    /// Retries once briefly on a transient connect/timeout failure at startup so brief DNS, TLS,
+    /// or system-proxy wakeups do not immediately send the user to the offline screen.
     pub fn login_status(&self) -> Result<LoginStatus, ProxyError> {
-        let response = self.send("/v1/auth/session")?;
+        let response = match self.send("/v1/auth/session") {
+            Ok(response) => response,
+            Err(ProxyError::Network(err)) if err.is_connect() || err.is_timeout() => {
+                std::thread::sleep(Duration::from_millis(600));
+                self.send("/v1/auth/session")?
+            }
+            Err(err) => return Err(err),
+        };
         let status: SessionDto = serde_json::from_slice(&read_capped(response, 64 * 1024)?)?;
         Ok(LoginStatus {
             available: status.login.available,
@@ -340,11 +361,13 @@ impl ProxyClient {
         })
     }
 
-    /// Builds a signed GET request for a proxy-relative path (`/v1/…`). The signature covers the
-    /// exact path the proxy receives, so a captured request cannot be replayed or retargeted. A
-    /// signed-in session goes along as a bearer token.
-    fn signed_get(&self, path: &str) -> Result<RequestBuilder, ProxyError> {
-        let timestamp = proxy_now()?.to_string();
+    /// Builds a signed GET request for a proxy-relative path (`/v1/…`), returning the request and
+    /// the [`CLOCK_OFFSET`] value used to sign it. The signature covers the exact path the proxy
+    /// receives, so a captured request cannot be replayed or retargeted. A signed-in session goes
+    /// along as a bearer token.
+    fn signed_get_with_offset(&self, path: &str) -> Result<(RequestBuilder, i64), ProxyError> {
+        let (timestamp, used_offset) = proxy_now_with_offset()?;
+        let timestamp = timestamp.to_string();
         let nonce = random_nonce();
         let signing_string = format!("GET\n{path}\n{timestamp}\n{nonce}");
         let mut mac = HmacSha256::new_from_slice(self.secret.as_bytes()).map_err(|_| ProxyError::Signing)?;
@@ -358,27 +381,39 @@ impl ProxyClient {
             .header("X-Drydock-Timestamp", timestamp)
             .header("X-Drydock-Nonce", nonce)
             .header("X-Drydock-Signature", signature);
-        Ok(match current_token() {
+        let request = match current_token() {
             Some(token) => request.header(AUTHORIZATION, format!("Bearer {token}")),
             None => request,
-        })
+        };
+        Ok((request, used_offset))
     }
 
     /// Sends a signed GET for `path` and hands back the proxy's answer as it is. An answer that shows
-    /// this computer's clock is off corrects it (see [`CLOCK_OFFSET`]); when the request was turned
-    /// away for that, it is signed again and sent once more.
+    /// this computer's clock is off corrects it (see [`CLOCK_OFFSET`]); when a `401` is not a
+    /// missing Discord login and the effective offset has shifted since signing (either from this
+    /// response or a concurrent request), it is signed again and sent once more.
     fn get(&self, path: &str, timeout: Option<Duration>) -> Result<Response, ProxyError> {
-        let attempt = || -> Result<Response, ProxyError> {
-            let request = self.signed_get(path)?;
+        let attempt = || -> Result<(Response, i64), ProxyError> {
+            let (request, used_offset) = self.signed_get_with_offset(path)?;
             let request = match timeout {
                 Some(timeout) => request.timeout(timeout),
                 None => request,
             };
-            Ok(request.send()?)
+            Ok((request.send()?, used_offset))
         };
-        let response = attempt()?;
-        if note_proxy_clock(&response) && response.status() == StatusCode::UNAUTHORIZED {
-            return attempt();
+        let (response, used_offset) = attempt()?;
+        note_proxy_clock(&response);
+        if response.status() == StatusCode::UNAUTHORIZED {
+            let shifted = (CLOCK_OFFSET.load(Ordering::Relaxed) - used_offset).abs() > CLOCK_TOLERANCE_SECS;
+            let body = response.text().unwrap_or_default();
+            if body.contains("login_required") {
+                note_login_required();
+                return Err(ProxyError::LoginRequired);
+            }
+            if shifted {
+                return attempt().map(|(retry, _)| retry);
+            }
+            return Err(ProxyError::Unauthorized);
         }
         Ok(response)
     }
@@ -540,10 +575,27 @@ fn local_now() -> Option<i64> {
     i64::try_from(elapsed.as_secs()).ok()
 }
 
-/// The proxy's time as far as this computer can tell, Unix seconds.
-fn proxy_now() -> Result<u64, ProxyError> {
+/// The proxy's time as far as this computer can tell, Unix seconds, paired with the offset used.
+fn proxy_now_with_offset() -> Result<(u64, i64), ProxyError> {
     let local = local_now().ok_or(ProxyError::Clock)?;
-    u64::try_from(local + CLOCK_OFFSET.load(Ordering::Relaxed)).map_err(|_| ProxyError::Clock)
+    let offset = CLOCK_OFFSET.load(Ordering::Relaxed);
+    let adjusted = u64::try_from(local + offset).map_err(|_| ProxyError::Clock)?;
+    Ok((adjusted, offset))
+}
+
+/// The proxy's time as far as this computer knows it, falling back to local Unix seconds.
+pub(crate) fn proxy_now_or_local() -> u64 {
+    proxy_now_with_offset()
+        .map(|(now, _)| now)
+        .ok()
+        .or_else(|| local_now().and_then(|secs| u64::try_from(secs).ok()))
+        .unwrap_or(0)
+}
+
+/// The proxy's time as far as this computer knows it, Unix seconds.
+#[must_use]
+pub fn proxy_clock_now() -> u64 {
+    proxy_now_or_local()
 }
 
 /// Takes the proxy's time from `response`'s `Date` header, and reports whether that corrected
@@ -579,19 +631,50 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+            if leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
+}
+
 /// Unix seconds of an HTTP date in the one form servers send (`Sun, 06 Nov 1994 08:49:37 GMT`).
 fn parse_http_date(text: &str) -> Option<i64> {
-    let mut parts = text.split_whitespace().skip(1);
-    let day: i64 = parts.next()?.parse().ok()?;
-    let month_name = parts.next()?;
-    let month = MONTHS.iter().position(|name| *name == month_name)? as i64 + 1;
-    let year: i64 = parts.next()?.parse().ok()?;
-    let mut clock = parts.next()?.split(':').map(|part| part.parse::<i64>().ok());
-    let (hour, minute, second) = (clock.next()??, clock.next()??, clock.next()??);
-    if parts.next()? != "GMT" || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+    let (weekday, rest) = text.split_once(", ")?;
+    if !matches!(weekday, "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun") {
         return None;
     }
-    Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
+    let mut parts = rest.split_whitespace();
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month_name = parts.next()?;
+    let month = MONTHS.iter().position(|name| *name == month_name)? as u32 + 1;
+    let year: u32 = parts.next()?.parse().ok()?;
+    let mut clock = parts.next()?.split(':');
+    let hour: u32 = clock.next()?.parse().ok()?;
+    let minute: u32 = clock.next()?.parse().ok()?;
+    let second: u32 = clock.next()?.parse().ok()?;
+    if clock.next().is_some() || parts.next()? != "GMT" || parts.next().is_some() {
+        return None;
+    }
+    if !(1970..=9999).contains(&year)
+        || !(1..=days_in_month(year, month)).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    Some(
+        days_from_civil(i64::from(year), i64::from(month), i64::from(day)) * 86_400
+            + i64::from(hour) * 3_600
+            + i64::from(minute) * 60
+            + i64::from(second),
+    )
 }
 
 /// Days from 1970-01-01 to a Gregorian date (Howard Hinnant's `days_from_civil`).
@@ -756,10 +839,82 @@ pub enum ProxyError {
     Clock,
     #[error(transparent)]
     Json(#[from] serde_json::Error),
-    #[error(transparent)]
+    #[error("{}", format_network_error(.0, "the server"))]
     Network(#[from] reqwest::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+fn deepest_error_cause(err: &dyn std::error::Error) -> Option<String> {
+    let mut current = err.source()?;
+    while let Some(source) = current.source() {
+        current = source;
+    }
+    let normalized = current
+        .to_string()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if normalized.is_empty() {
+        return None;
+    }
+    const MAX_CAUSE_CHARS: usize = 100;
+    if normalized.chars().count() <= MAX_CAUSE_CHARS {
+        Some(normalized)
+    } else {
+        let truncated: String = normalized.chars().take(MAX_CAUSE_CHARS - 1).collect();
+        Some(format!("{}…", truncated.trim_end()))
+    }
+}
+
+pub(crate) fn format_network_error(err: &reqwest::Error, target: &str) -> String {
+    if let Some(status) = err.status() {
+        return format!("{target} returned HTTP {}", status.as_u16());
+    }
+    let detail = deepest_error_cause(err);
+    let base = if err.is_timeout() {
+        format!("Timed out connecting to {target}")
+    } else if err.is_connect() {
+        match &detail {
+            Some(_) => format!("Could not reach {target}"),
+            None => format!("Could not reach {target} (check your internet connection)"),
+        }
+    } else if err.is_body() || err.is_decode() {
+        format!("Connection to {target} was interrupted")
+    } else {
+        format!("Network error talking to {target}")
+    };
+    match detail {
+        Some(detail) => format!("{base}: {detail}"),
+        None => base,
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct ClockTestGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for ClockTestGuard {
+    fn drop(&mut self) {
+        CLOCK_OFFSET.store(0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn lock_clock_for_test() -> ClockTestGuard {
+    static CLOCK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = CLOCK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    CLOCK_OFFSET.store(0, Ordering::Relaxed);
+    ClockTestGuard { _lock: guard }
+}
+
+#[cfg(test)]
+pub(crate) fn set_clock_offset_for_test(_guard: &ClockTestGuard, offset: i64) {
+    CLOCK_OFFSET.store(offset, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -783,6 +938,9 @@ mod tests {
         );
         assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 CET"), None);
         assert_eq!(parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"), None);
+        assert_eq!(parse_http_date("Thu, 31 Feb 2024 00:00:00 GMT"), None);
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 -1:00:00 GMT"), None);
+        assert_eq!(parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT extra"), None);
         assert_eq!(parse_http_date(""), None);
     }
 
@@ -790,6 +948,7 @@ mod tests {
     fn a_request_turned_away_for_the_clock_is_signed_again_with_the_proxys_time() {
         use std::io::{BufRead, BufReader, Write};
 
+        let _clock = lock_clock_for_test();
         // A proxy whose clock reads 1994: anything signed more than a minute from that is refused.
         const PROXY_NOW: i64 = 784_111_777;
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
@@ -836,9 +995,148 @@ mod tests {
             secret: "test".to_owned(),
         };
         let status = client.login_status();
-        CLOCK_OFFSET.store(0, Ordering::Relaxed);
         assert!(status.expect("answered after the correction").required);
         assert_eq!(server.join().expect("server"), [false, true]);
+    }
+
+    #[test]
+    fn concurrent_requests_both_retry_when_another_request_updated_the_clock_offset() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::Barrier;
+
+        let _clock = lock_clock_for_test();
+        const PROXY_NOW: i64 = 784_111_777;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let barrier = std::sync::Arc::new(Barrier::new(2));
+        let server_barrier = std::sync::Arc::clone(&barrier);
+
+        let server = std::thread::spawn(move || {
+            let mut s1 = listener.incoming().next().expect("s1").expect("conn1");
+            let mut s2 = listener.incoming().next().expect("s2").expect("conn2");
+            let read_ts = |stream: &mut std::net::TcpStream| {
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut ts = None;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).expect("line");
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("x-drydock-timestamp:") {
+                        ts = value.trim().parse::<i64>().ok();
+                    }
+                }
+                ts
+            };
+            let send = |stream: &mut std::net::TcpStream, status: &str, body: &str| {
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .expect("write");
+            };
+            // Both initial requests arrive with unadjusted clock -> both receive 401.
+            let _ = read_ts(&mut s1);
+            let _ = read_ts(&mut s2);
+            send(&mut s1, "401 Unauthorized", r#"{"error":"unauthorized"}"#);
+            // Wait until both threads have sent initial requests and s1's retry arrives, ensuring
+            // CLOCK_OFFSET was already updated by thread 1 before thread 2 reads its 401.
+            let mut s3 = listener.incoming().next().expect("s3").expect("conn3");
+            let ts3 = read_ts(&mut s3).expect("ts3");
+            assert!((ts3 - PROXY_NOW).abs() <= 60);
+            send(
+                &mut s3,
+                "200 OK",
+                r#"{"login":{"available":true,"required":true},"user":null}"#,
+            );
+            drop(server_barrier);
+            // Now let thread 2 see its 401 after CLOCK_OFFSET is already PROXY_NOW - local.
+            send(&mut s2, "401 Unauthorized", r#"{"error":"unauthorized"}"#);
+            let mut s4 = listener.incoming().next().expect("s4").expect("conn4");
+            let ts4 = read_ts(&mut s4).expect("ts4");
+            assert!((ts4 - PROXY_NOW).abs() <= 60);
+            send(
+                &mut s4,
+                "200 OK",
+                r#"{"login":{"available":true,"required":true},"user":null}"#,
+            );
+        });
+
+        let c1 = ProxyClient {
+            client: Client::builder().build().expect("client"),
+            base_url: format!("http://127.0.0.1:{port}"),
+            secret: "test".to_owned(),
+        };
+        let c2 = ProxyClient {
+            client: Client::builder().build().expect("client"),
+            base_url: format!("http://127.0.0.1:{port}"),
+            secret: "test".to_owned(),
+        };
+        let t1 = std::thread::spawn(move || c1.login_status());
+        let t2 = std::thread::spawn(move || c2.login_status());
+        assert!(t1.join().expect("t1").expect("t1 ok").required);
+        assert!(t2.join().expect("t2").expect("t2 ok").required);
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn login_required_401_does_not_retry_even_when_clock_differs() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let _clock = lock_clock_for_test();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let server = std::thread::spawn(move || {
+            let mut count = 0;
+            for stream in listener.incoming().take(1) {
+                let mut stream = stream.expect("connection");
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).expect("line");
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let body = r#"{"error":"login_required"}"#;
+                write!(
+                    stream,
+                    "HTTP/1.1 401 Unauthorized\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .expect("write");
+                count += 1;
+            }
+            count
+        });
+
+        let client = ProxyClient {
+            client: Client::builder().build().expect("client"),
+            base_url: format!("http://127.0.0.1:{port}"),
+            secret: "test".to_owned(),
+        };
+        let err = client.login_status().expect_err("must require login");
+        assert!(matches!(err, ProxyError::LoginRequired));
+        assert_eq!(server.join().expect("server"), 1);
+    }
+
+    #[test]
+    fn invalid_source_parameter_is_rejected_before_signing() {
+        let client = ProxyClient {
+            client: Client::builder().build().expect("client"),
+            base_url: "http://127.0.0.1:1".to_owned(),
+            secret: "test".to_owned(),
+        };
+        assert!(matches!(
+            client.download_lua_from(730, Some("ryu&admin=1")),
+            Err(ProxyError::Signing)
+        ));
+        assert!(matches!(
+            client.depot_package_from(730, Some("../evil"), &AtomicBool::new(false)),
+            Err(ProxyError::Signing)
+        ));
     }
 
     #[test]
@@ -903,5 +1201,66 @@ mod tests {
         mac.update(signing_string.as_bytes());
         let signature = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
         assert_eq!(signature, "l+/pk0jM9UXgbgGYkAfnE+IS3yJ51BvqxMv8MMoY5cs=");
+    }
+
+    #[test]
+    fn deepest_error_cause_unwraps_normalizes_and_truncates() {
+        use std::fmt;
+
+        #[derive(Debug)]
+        struct Leaf(String);
+        impl fmt::Display for Leaf {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+        impl std::error::Error for Leaf {}
+
+        #[derive(Debug)]
+        struct Wrapper(Leaf);
+        impl fmt::Display for Wrapper {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("outer url leaked")
+            }
+        }
+        impl std::error::Error for Wrapper {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        assert_eq!(deepest_error_cause(&Leaf("no source".into())), None);
+        assert_eq!(
+            deepest_error_cause(&Wrapper(Leaf("  line1\n\tline2  ".into()))).as_deref(),
+            Some("line1 line2")
+        );
+
+        let long = "ä".repeat(150);
+        let truncated = deepest_error_cause(&Wrapper(Leaf(long))).expect("cause");
+        assert!(truncated.chars().count() <= 100);
+        assert!(truncated.ends_with('…'));
+    }
+
+    #[test]
+    fn network_error_formatting_surfaces_cause_without_leaking_url() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        drop(listener);
+
+        let client = Client::builder().no_proxy().build().expect("client");
+        let err = client
+            .get(format!("http://{addr}/v1/auth/session"))
+            .send()
+            .expect_err("closed port must fail");
+        let formatted = format_network_error(&err, "the server");
+        assert!(
+            formatted.starts_with("Could not reach the server: "),
+            "unexpected format: {formatted}"
+        );
+        assert!(!formatted.contains("http://"), "must not leak URL: {formatted}");
+        assert!(
+            !formatted.contains("/v1/auth/session"),
+            "must not leak path: {formatted}"
+        );
     }
 }

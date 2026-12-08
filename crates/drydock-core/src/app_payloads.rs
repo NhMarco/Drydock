@@ -140,7 +140,22 @@ impl AppPayloadStore {
     /// Whether anything usable is stored for this app.
     #[must_use]
     pub fn has(&self, app_id: u32) -> bool {
-        !self.load(app_id).is_empty()
+        let lock = lock_app(&self.app_directory(app_id));
+        let _guard = hold(&lock);
+        let Ok(entries) = fs::read_dir(self.readable_directory(app_id)) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_file())
+                && entry
+                    .file_name()
+                    .to_str()
+                    .filter(|name| is_safe_name(name))
+                    .is_some_and(|name| {
+                        let lower = name.to_ascii_lowercase();
+                        lower.ends_with(".lua") || lower.ends_with(".manifest")
+                    })
+        })
     }
 
     /// Writes the payload, replacing whatever was stored for this app.
@@ -500,5 +515,13 @@ mod tests {
             )
             .expect("save");
         assert_eq!(store.size_bytes(), 13);
+        assert!(store.has(9));
+        assert!(!store.has(999));
+
+        // Unrelated files in an app folder do not count as a usable payload.
+        let other = store.app_directory(10);
+        fs::create_dir_all(&other).expect("mkdir");
+        fs::write(other.join("notes.txt"), b"ignored").expect("write");
+        assert!(!store.has(10));
     }
 }

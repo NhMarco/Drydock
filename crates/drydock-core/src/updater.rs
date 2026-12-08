@@ -190,19 +190,17 @@ impl AppUpdater {
         if args.first().map(String::as_str) != Some(APPLY_ARGUMENT) {
             return false;
         }
-        let _ = apply_from_args(args);
+        if let Err(error) = apply_from_args(args) {
+            eprintln!("Update apply failed: {error}");
+        }
         true
     }
 
     fn latest_release(&self) -> Result<GitHubRelease, UpdateError> {
         let url = format!("https://api.github.com/repos/{}/releases/latest", self.repository);
-        let response = self
-            .authorized_get(&url, "application/vnd.github+json")?
-            .error_for_status()?;
-        if response.content_length().is_some_and(|size| size > 256 * 1024) {
-            return Err(UpdateError::InvalidRelease);
-        }
-        Ok(response.json()?)
+        let response = self.authorized_get(&url, "application/vnd.github+json")?;
+        let bytes = read_limited(response, 256 * 1024)?;
+        serde_json::from_slice(&bytes).map_err(|_| UpdateError::InvalidRelease)
     }
 
     fn authorized_get(&self, url: &str, accept: &'static str) -> Result<Response, UpdateError> {
@@ -411,8 +409,18 @@ fn update_directory() -> PathBuf {
 }
 
 fn expected_update_source(path: &Path) -> bool {
-    let expected = update_directory();
-    path.parent().is_some_and(|parent| parent == expected)
+    expected_update_source_in(path, &update_directory())
+}
+
+fn expected_update_source_in(path: &Path, expected: &Path) -> bool {
+    let parent_matches = path.parent().is_some_and(|parent| {
+        parent == expected
+            || fs::canonicalize(parent)
+                .ok()
+                .zip(fs::canonicalize(expected).ok())
+                .is_some_and(|(actual, expected)| actual == expected)
+    });
+    parent_matches
         && path
             .file_name()
             .and_then(|name| name.to_str())
@@ -456,7 +464,14 @@ fn expected_target_name(path: &Path) -> bool {
 /// in place instead of silently disabling the updater on a name mismatch. Another product's names
 /// never qualify: a white-label build does not take a file called Drydock for itself.
 fn is_installed_binary_name(name: &str) -> bool {
-    name == PRODUCT.executable || target_asset_name() == Some(name)
+    let matches = |expected: &str| {
+        if cfg!(windows) {
+            name.eq_ignore_ascii_case(expected)
+        } else {
+            name == expected
+        }
+    };
+    matches(PRODUCT.executable) || target_asset_name().is_some_and(matches)
 }
 
 /// The token the updater sends to GitHub: the update token baked in for a private update
@@ -712,6 +727,20 @@ mod tests {
         };
         assert!(!is_installed_binary_name(other.executable));
         assert!(!is_installed_binary_name(other.assets.windows_x64));
+        if cfg!(windows) {
+            assert!(is_installed_binary_name(&PRODUCT.executable.to_ascii_lowercase()));
+            assert!(is_installed_binary_name(&PRODUCT.executable.to_ascii_uppercase()));
+        }
+    }
+
+    #[test]
+    fn expected_update_source_matches_equivalent_parent_paths() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let updates = root.path().join("updates");
+        fs::create_dir_all(&updates).expect("mkdir");
+        let staged = updates.join(format!("{}-1.0.0.exe", PRODUCT.name));
+        let non_canonical = root.path().join(".").join("updates");
+        assert!(expected_update_source_in(&staged, &non_canonical));
     }
 
     /// Some product other than Drydock, for the tests that must hold for every product.

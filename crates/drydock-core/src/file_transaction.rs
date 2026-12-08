@@ -70,11 +70,18 @@ impl FileTransaction {
     }
 
     fn remember(&mut self, target: &Path) -> io::Result<()> {
-        if self.remembered.contains(target) {
+        self.scope.ensure_unlinked(target)?;
+        let key = remember_key(target);
+        if self.remembered.contains(&key) {
             return Ok(());
         }
-        let directory = self.backup.as_ref().unwrap().path().to_owned();
-        let backup = if target.exists() {
+        let directory = self
+            .backup
+            .as_ref()
+            .ok_or_else(|| io::Error::other("transaction already finished"))?
+            .path()
+            .to_owned();
+        let backup = if fs::symlink_metadata(target).is_ok() {
             let path = directory.join(self.changed.len().to_string());
             let mut output = fs::File::create(&path)?;
             // Reading is all a backup needs; a read-only original must still be removable.
@@ -96,7 +103,7 @@ impl FileTransaction {
             .open(directory.join("targets.jsonl"))?
             .write_all(&line)?;
         self.changed.push((target.to_owned(), backup));
-        self.remembered.insert(target.to_owned());
+        self.remembered.insert(key);
         Ok(())
     }
 
@@ -110,7 +117,7 @@ impl FileTransaction {
 
     pub(crate) fn remove(&mut self, target: &Path) -> io::Result<()> {
         self.remember(target)?;
-        if target.exists() {
+        if fs::symlink_metadata(target).is_ok() {
             self.scope.remove(target)?;
         }
         Ok(())
@@ -121,6 +128,9 @@ impl FileTransaction {
     }
 
     pub(crate) fn rollback(&mut self) -> io::Result<()> {
+        if self.finished {
+            return Ok(());
+        }
         let mut failures = Vec::new();
         for (target, backup) in self.changed.iter().rev() {
             let result = match backup {
@@ -145,12 +155,30 @@ impl FileTransaction {
         if failures.is_empty() {
             return Ok(());
         }
-        let recovery = self.backup.take().unwrap().keep();
-        Err(io::Error::other(format!(
-            "Rollback incomplete; originals retained at {}: {}",
-            recovery.display(),
-            failures.join("; ")
-        )))
+        if let Some(backup) = self.backup.take() {
+            let recovery = backup.keep();
+            Err(io::Error::other(format!(
+                "Rollback incomplete; originals retained at {}: {}",
+                recovery.display(),
+                failures.join("; ")
+            )))
+        } else {
+            Err(io::Error::other(format!(
+                "Rollback incomplete: {}",
+                failures.join("; ")
+            )))
+        }
+    }
+}
+
+fn remember_key(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(path.to_string_lossy().to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
     }
 }
 
@@ -227,5 +255,19 @@ mod tests {
         tx.rollback().unwrap();
         assert_eq!(fs::read_to_string(&target).unwrap(), "original");
         assert!(fs::metadata(&target).unwrap().permissions().readonly());
+    }
+
+    #[test]
+    fn double_rollback_does_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("old");
+        let source = dir.path().join("source");
+        fs::write(&target, "original").unwrap();
+        fs::write(&source, "replacement").unwrap();
+        let mut tx = FileTransaction::new(dir.path()).unwrap();
+        tx.replace(&source, &target).unwrap();
+        tx.rollback().unwrap();
+        tx.rollback().unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original");
     }
 }

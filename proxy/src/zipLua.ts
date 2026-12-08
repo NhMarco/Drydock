@@ -18,6 +18,7 @@ const MAXIMUM_COMMENT = 0xffff;
 
 const FLAG_ENCRYPTED = 0x0001;
 const FLAG_DATA_DESCRIPTOR = 0x0008;
+const MAX_ENTRY_BYTES = 32 * 1024 * 1024;
 const METHOD_STORED = 0;
 const METHOD_DEFLATED = 8;
 
@@ -95,11 +96,17 @@ function readEntries(zip: Buffer): { entries: Entry[]; comment: Buffer } | null 
 /** The bytes of an entry this can read, verified against its CRC, or null. */
 function readEntry(entry: Entry): Buffer | null {
   if (entry.flags & FLAG_ENCRYPTED) return null;
+  if (entry.uncompressedSize > MAX_ENTRY_BYTES) return null;
   let bytes: Buffer;
   try {
-    if (entry.method === METHOD_STORED) bytes = Buffer.from(entry.compressed);
-    else if (entry.method === METHOD_DEFLATED) bytes = inflateRawSync(entry.compressed);
-    else return null;
+    if (entry.method === METHOD_STORED) {
+      if (entry.compressed.length > MAX_ENTRY_BYTES) return null;
+      bytes = Buffer.from(entry.compressed);
+    } else if (entry.method === METHOD_DEFLATED) {
+      bytes = inflateRawSync(entry.compressed, { maxOutputLength: MAX_ENTRY_BYTES });
+    } else {
+      return null;
+    }
   } catch {
     return null;
   }
@@ -109,10 +116,23 @@ function readEntry(entry: Entry): Buffer | null {
 
 /**
  * The entries of `zip` with their bytes (null for one this cannot read), or null when it is not an
- * archive this reads.
+ * archive this reads. When `extensions` is given (e.g. `[".lua", ".manifest"]`), other entries are
+ * skipped without decompressing.
  */
-export function readZipEntries(zip: Buffer): { name: string; bytes: Buffer | null }[] | null {
-  return readEntries(zip)?.entries.map((entry) => ({ name: entry.name, bytes: readEntry(entry) })) ?? null;
+export function readZipEntries(
+  zip: Buffer,
+  extensions?: readonly string[],
+): { name: string; bytes: Buffer | null }[] | null {
+  const archive = readEntries(zip);
+  if (!archive) return null;
+  const normalized = extensions?.map((ext) => ext.toLowerCase());
+  return archive.entries
+    .filter((entry) => {
+      if (!normalized) return true;
+      const lower = entry.name.toLowerCase();
+      return normalized.some((ext) => lower.endsWith(ext));
+    })
+    .map((entry) => ({ name: entry.name, bytes: readEntry(entry) }));
 }
 
 /**
@@ -158,6 +178,7 @@ export function rewriteLuaEntries(zip: Buffer, transform: (name: string, lua: st
     local.writeUInt16LE(name.length, 26);
     local.writeUInt16LE(entry.localExtra.length, 28);
 
+    if (offset > 0xffffffff) return null;
     const record = Buffer.from(entry.record);
     record.writeUInt16LE(flags, 8);
     record.writeUInt16LE(entry.method, 10);
@@ -170,7 +191,9 @@ export function rewriteLuaEntries(zip: Buffer, transform: (name: string, lua: st
     parts.push(local, name, entry.localExtra, entry.compressed);
     offset += local.length + name.length + entry.localExtra.length + entry.compressed.length;
   }
+  if (offset > 0xffffffff) return null;
   const directory = Buffer.concat(records);
+  if (directory.length > 0xffffffff) return null;
   const end = Buffer.alloc(END_RECORD_SIZE);
   end.writeUInt32LE(END_OF_CENTRAL_DIRECTORY, 0);
   end.writeUInt16LE(archive.entries.length, 8);
@@ -178,6 +201,5 @@ export function rewriteLuaEntries(zip: Buffer, transform: (name: string, lua: st
   end.writeUInt32LE(directory.length, 12);
   end.writeUInt32LE(offset, 16);
   end.writeUInt16LE(archive.comment.length, 20);
-  if (offset > 0xffffffff) return null;
   return Buffer.concat([...parts, directory, end, archive.comment]);
 }

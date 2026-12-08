@@ -289,20 +289,26 @@ impl Settings {
 
         let temporary = path.with_extension("json.new");
         let bytes = serde_json::to_vec_pretty(self).map_err(SettingsError::Serialize)?;
-        let mut output = fs::File::create(&temporary).map_err(|source| SettingsError::Write {
-            path: temporary.clone(),
-            source,
-        })?;
-        output.write_all(&bytes).map_err(|source| SettingsError::Write {
-            path: temporary.clone(),
-            source,
-        })?;
-        output.sync_all().map_err(|source| SettingsError::Write {
-            path: temporary.clone(),
-            source,
-        })?;
-        replace_file(&temporary, path)?;
-        Ok(())
+        let result = (|| {
+            let mut output = fs::File::create(&temporary).map_err(|source| SettingsError::Write {
+                path: temporary.clone(),
+                source,
+            })?;
+            output.write_all(&bytes).map_err(|source| SettingsError::Write {
+                path: temporary.clone(),
+                source,
+            })?;
+            output.sync_all().map_err(|source| SettingsError::Write {
+                path: temporary.clone(),
+                source,
+            })?;
+            drop(output);
+            replace_file(&temporary, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
     }
 }
 
@@ -353,6 +359,15 @@ fn replace_file(temporary: &Path, destination: &Path) -> Result<(), SettingsErro
     }
 
     let backup = backup_path(destination);
+    // Never replace a valid `.bak` with an unreadable `destination` (e.g. a repair save right
+    // after `RecoveredFromBackup`), or a crash mid-swap would destroy the only good copy.
+    if read_parsed(destination).is_none() && backup.exists() {
+        return fs::rename(temporary, destination).map_err(|source| SettingsError::Write {
+            path: destination.to_path_buf(),
+            source,
+        });
+    }
+
     if backup.exists() {
         fs::remove_file(&backup).map_err(|source| SettingsError::Write {
             path: backup.clone(),
@@ -580,6 +595,35 @@ mod tests {
             "saving must stay blocked so nothing is overwritten"
         );
         assert_eq!(settings.games_directory, "");
+    }
+
+    #[test]
+    fn repair_save_after_backup_recovery_preserves_the_valid_backup() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("settings.json");
+        let mut good = Settings::default();
+        good.installed_games.insert(
+            730,
+            InstalledGame {
+                name: "CS".into(),
+                install_dir: "D:/Games/CS".into(),
+                cracked: false,
+                source: String::new(),
+            },
+        );
+        good.save(&path).expect("save good");
+        good.save(&path).expect("save again so backup exists");
+        fs::write(&path, b"{ corrupt").expect("corrupt main file");
+
+        let (repaired, outcome) = Settings::load_recovering(&path);
+        assert!(matches!(outcome, LoadOutcome::RecoveredFromBackup { .. }));
+        repaired.save(&path).expect("repair save");
+
+        assert!(read_parsed(&path).is_some(), "main file repaired");
+        assert!(
+            read_parsed(&backup_path(&path)).is_some(),
+            "existing valid backup was not overwritten with corrupt bytes"
+        );
     }
 
     #[test]

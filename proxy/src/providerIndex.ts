@@ -4,7 +4,8 @@
 // typed arrays (a few MB for every provider together, not a map per app), and persisted beside the
 // gamelist so a restart has it at once instead of after the next hourly refresh.
 
-import { readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
 import type { FastifyBaseLogger } from "fastify";
 
 /** Providers whose gamelist names every Steam app, so being on it says nothing about an unlock. */
@@ -52,10 +53,19 @@ export function buildListing(name: string, games: readonly object[]): ProviderLi
     const appid = toAppId(entry.appid);
     if (appid !== null) rows.push([appid, field ? toSeconds(entry[field]) : 0]);
   }
-  rows.sort((a, b) => a[0] - b[0]);
-  const ids = new Uint32Array(rows.length);
-  const updated = field ? new Uint32Array(rows.length) : null;
-  rows.forEach(([appid, seconds], index) => {
+  rows.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  const deduped: [number, number][] = [];
+  for (const row of rows) {
+    const previous = deduped[deduped.length - 1];
+    if (previous && previous[0] === row[0]) {
+      if (row[1] > previous[1]) previous[1] = row[1];
+    } else {
+      deduped.push(row);
+    }
+  }
+  const ids = new Uint32Array(deduped.length);
+  const updated = field ? new Uint32Array(deduped.length) : null;
+  deduped.forEach(([appid, seconds], index) => {
     ids[index] = appid;
     if (updated) updated[index] = seconds;
   });
@@ -76,8 +86,10 @@ function find(ids: Uint32Array, appid: number): number {
 }
 
 const toBase64 = (array: Uint32Array) => Buffer.from(array.buffer, array.byteOffset, array.byteLength).toString("base64");
-const fromBase64 = (text: string) => {
+const fromBase64 = (text: string): Uint32Array | null => {
+  if (typeof text !== "string") return null;
   const bytes = Buffer.from(text, "base64");
+  if (bytes.byteLength % 4 !== 0) return null;
   return new Uint32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
 };
 
@@ -111,7 +123,9 @@ export class ProviderIndex {
       const stored = JSON.parse(await readFile(this.file, "utf8")) as Record<string, { ids: string; updated: string | null }>;
       for (const [name, listing] of Object.entries(stored)) {
         const ids = fromBase64(listing.ids);
+        if (!ids) continue;
         const updated = listing.updated === null ? null : fromBase64(listing.updated);
+        if (listing.updated !== null && !updated) continue;
         if (updated && updated.length !== ids.length) continue;
         this.listings.set(name, { ids, updated });
       }
@@ -130,9 +144,11 @@ export class ProviderIndex {
     }
     const temporary = `${this.file}.${process.pid}.tmp`;
     try {
+      await mkdir(dirname(this.file), { recursive: true });
       await writeFile(temporary, JSON.stringify(body));
       await rename(temporary, this.file);
     } catch (error) {
+      await rm(temporary, { force: true }).catch(() => {});
       this.log.warn({ err: error }, "Could not persist the provider index.");
     }
   }

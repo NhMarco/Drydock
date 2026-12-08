@@ -79,7 +79,7 @@ impl PortablePaths {
         if legacy == self.root || !legacy.join("settings.json").is_file() {
             return;
         }
-        let _ = copy_dir_recursive(&legacy, &self.root);
+        let _ = copy_dir_recursive(&legacy, &self.root, true);
     }
 }
 
@@ -118,17 +118,29 @@ fn directory_size(path: &Path) -> u64 {
         .sum()
 }
 
-fn copy_dir_recursive(from: &Path, to: &Path) -> io::Result<()> {
+fn copy_dir_recursive(from: &Path, to: &Path, is_root: bool) -> io::Result<()> {
     fs::create_dir_all(to)?;
+    let mut deferred_settings: Option<(PathBuf, PathBuf)> = None;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
         let source = entry.path();
         let destination = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir_recursive(&source, &destination)?;
-        } else {
-            fs::copy(&source, &destination)?;
+        if file_type.is_dir() {
+            copy_dir_recursive(&source, &destination, false)?;
+        } else if file_type.is_file() {
+            if is_root && entry.file_name() == "settings.json" {
+                deferred_settings = Some((source, destination));
+            } else {
+                fs::copy(&source, &destination)?;
+            }
         }
+    }
+    if let Some((source, destination)) = deferred_settings {
+        crate::safe_path::write_atomic(&destination, &fs::read(&source)?)?;
     }
     Ok(())
 }
@@ -169,5 +181,31 @@ mod tests {
                 Some(PRODUCT.name)
             );
         }
+    }
+
+    #[test]
+    fn copy_dir_skips_links_and_defers_settings() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let legacy = temp.path().join("legacy");
+        let target = temp.path().join("target");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), b"outside").unwrap();
+        fs::write(legacy.join("settings.json"), b"{\"theme\":\"dark\"}").unwrap();
+        fs::write(legacy.join("other.dat"), b"data").unwrap();
+        crate::safe_path::link_folder(&outside, &legacy.join("linked"));
+
+        copy_dir_recursive(&legacy, &target, true).unwrap();
+
+        assert_eq!(
+            fs::read(target.join("settings.json")).unwrap(),
+            b"{\"theme\":\"dark\"}"
+        );
+        assert_eq!(fs::read(target.join("other.dat")).unwrap(), b"data");
+        assert!(
+            !target.join("linked").exists(),
+            "links must not be copied recursively"
+        );
     }
 }

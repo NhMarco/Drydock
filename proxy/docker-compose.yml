@@ -10,25 +10,32 @@ services:
       - .env
     environment:
       # Bind only to the compose network; the reverse proxy is the public entry point.
-      HOST: 0.0.0.0
-      PORT: 8080
-      NODE_ENV: production
-      DATA_DIR: /app/data
+      HOST: ${HOST:-0.0.0.0}
+      PORT: ${PORT:-8080}
+      NODE_ENV: ${NODE_ENV:-production}
+      DATA_DIR: ${DATA_DIR:-/app/data}
       # Believe only the reverse proxy in front (it reaches the container from a private network)
       # about the client address — never "true", which believes whatever a client writes into
       # X-Forwarded-For and so defeats every per-IP limit. See .env.example.
-      TRUST_PROXY: "loopback,linklocal,uniquelocal"
+      TRUST_PROXY: ${TRUST_PROXY:-loopback,linklocal,uniquelocal}
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
     volumes:
       - gamelist-data:/app/data
     # Expose to the host only for local testing; comment out when a reverse proxy fronts it.
     ports:
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${PORT:-8080}:${PORT:-8080}"
     healthcheck:
       test:
         - CMD
         - node
         - -e
-        - "fetch('http://127.0.0.1:8080/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+        - "fetch('http://127.0.0.1:'+(process.env.PORT||8080)+'/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
       interval: 30s
       timeout: 5s
       retries: 3

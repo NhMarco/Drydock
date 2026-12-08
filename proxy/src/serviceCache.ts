@@ -7,6 +7,7 @@ import type { FastifyBaseLogger } from "fastify";
 import type { Config } from "./config.js";
 import type { GitHubClient } from "./github.js";
 import { GitHubError } from "./github.js";
+import { TtlCache } from "./ttlCache.js";
 import { parseServiceVersion } from "./version.js";
 
 export interface ServiceFile {
@@ -24,50 +25,33 @@ export interface ServiceManifest {
 interface CachedManifest {
   manifest: ServiceManifest;
   byName: Map<string, ServiceFile>;
-  expiresAt: number;
 }
 
 export class ServiceCache {
-  private cached: CachedManifest | null = null;
-  private inflight: Promise<CachedManifest> | null = null;
+  private readonly cache: TtlCache<CachedManifest>;
 
   constructor(
     private readonly config: Config,
     private readonly github: GitHubClient,
     private readonly log: FastifyBaseLogger,
-  ) {}
+  ) {
+    this.cache = new TtlCache(
+      async () => ({
+        value: await this.build(),
+        ttlMs: this.config.serviceManifestTtlSeconds * 1000,
+      }),
+      (error) => {
+        this.log.warn({ err: error }, "Service manifest refresh failed; serving previous copy.");
+      },
+    );
+  }
 
   async getManifest(): Promise<ServiceManifest> {
-    return (await this.load()).manifest;
+    return (await this.cache.get()).manifest;
   }
 
   async resolveFile(name: string): Promise<ServiceFile | undefined> {
-    return (await this.load()).byName.get(name.toLowerCase());
-  }
-
-  private async load(): Promise<CachedManifest> {
-    const now = Date.now();
-    if (this.cached && this.cached.expiresAt > now) return this.cached;
-    if (this.inflight) return this.inflight;
-
-    this.inflight = this.build()
-      .then((built) => {
-        this.cached = built;
-        return built;
-      })
-      .catch((error) => {
-        // On refresh failure keep serving the last good manifest if we still have one.
-        if (this.cached) {
-          this.log.warn({ err: error }, "Service manifest refresh failed; serving previous copy.");
-          return this.cached;
-        }
-        throw error;
-      })
-      .finally(() => {
-        this.inflight = null;
-      });
-
-    return this.inflight;
+    return (await this.cache.get()).byName.get(name.toLowerCase());
   }
 
   private async build(): Promise<CachedManifest> {
@@ -99,10 +83,6 @@ export class ServiceCache {
     const version = parseServiceVersion(await this.github.fetchRawText(versionPath));
 
     this.log.info({ count: files.length, version }, "Service manifest built.");
-    return {
-      manifest: { version, files },
-      byName,
-      expiresAt: Date.now() + this.config.serviceManifestTtlSeconds * 1000,
-    };
+    return { manifest: { version, files }, byName };
   }
 }

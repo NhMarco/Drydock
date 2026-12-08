@@ -5,7 +5,7 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   # Nothing is built or published until the tag is shown to be a real release of reviewed code.
@@ -15,6 +15,7 @@ jobs:
   # catches the honest mistake of tagging a local branch that was never pushed to main.
   guard:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -45,6 +46,7 @@ jobs:
   plan:
     needs: guard
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       matrix: ${{ steps.pick.outputs.matrix }}
     steps:
@@ -80,29 +82,34 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     name: build (${{ matrix.key }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Derive and validate release version
         shell: bash
         run: |
           version="${GITHUB_REF_NAME#v}"
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Release tags must use vMAJOR.MINOR.PATCH, for example v1.2.0" >&2
+            echo "::error::Release tags must use vMAJOR.MINOR.PATCH, for example v1.2.0" >&2
             exit 1
           fi
-          echo "DRYDOCK_RELEASE_VERSION=$version" >> "$GITHUB_ENV"
-          # The release is named after the product: Drydock, or a white-label repository's brand
-          # (the build picks the brand up by itself; only the file names need it here). Test for the
-          # file first: Actions runs bash with `-e -o pipefail`, so a sed on a missing file would end
-          # the step instead of falling back to Drydock.
-          product=Drydock
+
+          product="Drydock"
           if [[ -f brand/brand.toml ]]; then
-            name=$(sed -n 's/^name *= *"\([A-Za-z0-9_-]*\)".*/\1/p' brand/brand.toml | head -n 1)
-            product="${name:-Drydock}"
+            py_bin=$(command -v python3 || command -v python)
+            raw_name=$("$py_bin" -c 'import pathlib, tomllib; d = tomllib.loads(pathlib.Path("brand/brand.toml").read_text("utf-8")); print(str(d.get("name", "")).strip())')
+            if [[ -n "$raw_name" ]]; then
+              product="$raw_name"
+            fi
           fi
-          echo "BINARY=target/release/Drydock${{ matrix.extension }}" >> "$GITHUB_ENV"
-          echo "ASSET=${product}-${{ matrix.platform }}" >> "$GITHUB_ENV"
+
+          {
+            echo "DRYDOCK_RELEASE_VERSION=$version"
+            echo "BINARY=target/release/Drydock${{ matrix.extension }}"
+            echo "ASSET=${product}-${{ matrix.platform }}"
+          } >> "$GITHUB_ENV"
       - name: Install Linux desktop dependencies
         if: runner.os == 'Linux'
         run: >-
@@ -171,6 +178,9 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:

@@ -137,6 +137,34 @@ pub fn demote_front(queue: &mut Vec<QueuedDownload>, running: bool) -> QueueEffe
     }
 }
 
+/// Moves a queued download by `delta` steps (`-1` up, `+1` down) within `min_index..queue.len()`
+/// so the caller can protect any active front entry from being disturbed.
+pub fn move_queued(queue: &mut [QueuedDownload], app_id: u32, delta: isize, min_index: usize) -> QueueEffect {
+    if delta == 0 || min_index >= queue.len() {
+        return QueueEffect::Unchanged;
+    }
+    let Some(pos) = queue.iter().position(|item| item.app_id == app_id) else {
+        return QueueEffect::Unchanged;
+    };
+    if pos < min_index {
+        return QueueEffect::Unchanged;
+    }
+    let Some(target) = isize::try_from(pos).ok().and_then(|p| p.checked_add(delta)) else {
+        return QueueEffect::Unchanged;
+    };
+    if target < isize::try_from(min_index).unwrap_or(isize::MAX) {
+        return QueueEffect::Unchanged;
+    }
+    let Ok(target_idx) = usize::try_from(target) else {
+        return QueueEffect::Unchanged;
+    };
+    if target_idx >= queue.len() || target_idx == pos {
+        return QueueEffect::Unchanged;
+    }
+    queue.swap(pos, target_idx);
+    QueueEffect::PersistOnly
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,5 +292,22 @@ mod tests {
             vec![10, 20, 30],
             "a full rotation returns to the start"
         );
+    }
+
+    #[test]
+    fn move_queued_reorders_within_bounds_without_touching_front() {
+        let mut queue = vec![queued(10), queued(20), queued(30), queued(40)];
+        // Moving front (index 0) when min_index=1 is forbidden.
+        assert_eq!(move_queued(&mut queue, 10, 1, 1), QueueEffect::Unchanged);
+        // Moving index 1 up into protected slot 0 is forbidden.
+        assert_eq!(move_queued(&mut queue, 20, -1, 1), QueueEffect::Unchanged);
+        // Moving index 1 down swaps 20 and 30.
+        assert_eq!(move_queued(&mut queue, 20, 1, 1), QueueEffect::PersistOnly);
+        assert_eq!(ids(&queue), vec![10, 30, 20, 40]);
+        // Moving index 3 up swaps 40 and 20.
+        assert_eq!(move_queued(&mut queue, 40, -1, 1), QueueEffect::PersistOnly);
+        assert_eq!(ids(&queue), vec![10, 30, 40, 20]);
+        // Moving past the end is a no-op.
+        assert_eq!(move_queued(&mut queue, 20, 1, 1), QueueEffect::Unchanged);
     }
 }

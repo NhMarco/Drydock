@@ -3,7 +3,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
@@ -13,15 +13,19 @@ use thiserror::Error;
 use zip::ZipArchive;
 
 use super::cdn::{CdnClient, CdnError, ContentServer, ServerPool, process_chunk};
-use super::crypto::steam_adler_hash;
+use super::crypto::{MAXIMUM_CHUNK_BYTES, read_bounded, steam_adler_hash};
 use super::keys::DepotKeys;
-use super::manifest::{DepotManifest, ManifestError};
+use super::manifest::{DepotManifest, FileEntry, ManifestError};
 use crate::proxy::{ProxyClient, ProxyError};
 
 /// How many times a chunk may be fetched before the download gives up: a failed request moves on to
 /// another server (and gets at least one try per server), and so does a response that does not
 /// decode and check out.
 const CHUNK_ATTEMPTS: usize = 4;
+const MAXIMUM_CHUNK_ATTEMPTS: usize = 8;
+const MAXIMUM_NOT_FOUND_ATTEMPTS: usize = 2;
+const MAXIMUM_MANIFEST_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+const MAXIMUM_KEY_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum DepotDownloadError {
@@ -37,7 +41,7 @@ pub enum DepotDownloadError {
     MissingKey(u32),
     /// Every manifest in the package belongs to a depot whose key does not decrypt it.
     #[error(
-        "the source's depot key for depot {} does not fit its manifest, so it cannot be downloaded —          another source may have the right one",
+        "the source's depot key for depot {} does not fit its manifest, so it cannot be downloaded — another source may have the right one",
         depot_list(.0)
     )]
     WrongKey(Vec<u32>),
@@ -50,9 +54,9 @@ pub enum DepotDownloadError {
         source: std::io::Error,
     },
     #[error(
-        "not enough free space at {path}: the download needs about {} GB but only {} GB is available",
-        needed / 1_073_741_824,
-        available / 1_073_741_824
+        "not enough free space at {path}: the download needs about {} (including 256 MB headroom) but only {} is available",
+        format_bytes_human(needed.saturating_add(SPACE_HEADROOM_BYTES)),
+        format_bytes_human(*available)
     )]
     NotEnoughSpace {
         path: PathBuf,
@@ -173,14 +177,24 @@ impl DepotData {
         let mut raw_manifests: Vec<Vec<u8>> = Vec::new();
         let mut lua: Option<(String, Vec<u8>)> = None;
         for index in 0..archive.len() {
-            let mut entry = archive
+            let entry = archive
                 .by_index(index)
                 .map_err(|error| DepotDownloadError::Archive(error.to_string()))?;
             let name = entry.name().to_ascii_lowercase();
-            let mut bytes = Vec::with_capacity(crate::safe_path::capacity_hint(entry.size()));
-            entry
-                .read_to_end(&mut bytes)
-                .map_err(|error| DepotDownloadError::Archive(error.to_string()))?;
+            let max_bytes = if name.ends_with(".manifest") {
+                MAXIMUM_MANIFEST_ENTRY_BYTES
+            } else if name.ends_with(".lua") || name.ends_with(".key") {
+                MAXIMUM_KEY_ENTRY_BYTES
+            } else {
+                continue;
+            };
+            let hint = entry.size();
+            if hint > max_bytes as u64 {
+                return Err(DepotDownloadError::Archive(format!(
+                    "archive entry '{name}' exceeds maximum size of {max_bytes} bytes"
+                )));
+            }
+            let bytes = read_bounded(entry, max_bytes, hint).map_err(DepotDownloadError::Archive)?;
             if name.ends_with(".manifest") {
                 raw_manifests.push(bytes);
             } else if name.ends_with(".lua") {
@@ -287,7 +301,7 @@ impl DepotData {
             .flat_map(|manifest| &manifest.files)
             .filter(|file| !file.is_directory())
             .map(|file| file.size)
-            .sum()
+            .fold(0u64, u64::saturating_add)
     }
 }
 
@@ -372,7 +386,16 @@ fn download_from(
     max_bps: Option<u64>,
     mut progress: impl FnMut(DownloadProgress),
 ) -> Result<DownloadOutcome, DepotDownloadError> {
-    let total = data.total_bytes();
+    for manifest in &data.manifests {
+        if data.keys.get(manifest.depot_id).is_none() {
+            return Err(DepotDownloadError::MissingKey(manifest.depot_id));
+        }
+    }
+    let resolved = resolved_files(data, install_root);
+    let total = resolved
+        .iter()
+        .map(|(_, file, _)| file.size)
+        .fold(0u64, u64::saturating_add);
     let app_id = data.app_id;
     let pool = ServerPool::new(servers)?;
 
@@ -380,12 +403,7 @@ fn download_from(
     // takes a moment on a game of this size, so it says what it is doing and gives up when the user
     // stops the download. The files themselves are made as their chunks arrive (see
     // [`Engine::prepare_file`]), not here.
-    let total_files = data
-        .manifests
-        .iter()
-        .flat_map(|manifest| &manifest.files)
-        .filter(|file| !file.is_directory())
-        .count();
+    let total_files = resolved.len();
     let mut indexed = 0usize;
     let mut ticked = Instant::now();
     let mut tick = |progress: &mut dyn FnMut(DownloadProgress), done: usize, force: bool| {
@@ -419,66 +437,63 @@ fn download_from(
 
     // List every distinct chunk once, with each place it belongs. Folders named by the manifest are
     // created here — there are few of them, and an empty one would otherwise never be made at all.
-    let mut files: Vec<FileSlot> = Vec::new();
+    let mut files: Vec<FileSlot> = Vec::with_capacity(resolved.len());
     let mut chunks: Vec<ChunkTask> = Vec::new();
     let mut by_content: HashMap<(u32, [u8; 20], u32, u32), usize> = HashMap::new();
     let mut created: HashSet<PathBuf> = HashSet::new();
     for manifest in &data.manifests {
-        let depot_id = manifest.depot_id;
-        if data.keys.get(depot_id).is_none() {
-            return Err(DepotDownloadError::MissingKey(depot_id));
-        }
         for file in &manifest.files {
-            let target = joined(install_root, &file.path);
             if file.is_directory() {
+                let target = joined(install_root, &file.path);
                 if created.insert(target.clone()) {
                     scope
                         .create_dir_all(&target)
                         .map_err(|error| io_err(&target, error))?;
                 }
-                continue;
             }
-            indexed += 1;
-            if cancel.load(Ordering::Relaxed) {
-                return Err(DepotDownloadError::Cancelled);
+        }
+    }
+    for (depot_id, file, target) in resolved {
+        indexed += 1;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DepotDownloadError::Cancelled);
+        }
+        tick(&mut progress, indexed, false);
+        // An empty file has no chunks, so no fetcher will ever reach it: it is made here or not
+        // at all. There are few of them, unlike the rest.
+        let prepared = if file.chunks.is_empty() {
+            if let Some(parent) = target.parent()
+                && created.insert(parent.to_owned())
+            {
+                scope
+                    .create_dir_all(parent)
+                    .map_err(|error| io_err(parent, error))?;
             }
-            tick(&mut progress, indexed, false);
-            // An empty file has no chunks, so no fetcher will ever reach it: it is made here or not
-            // at all. There are few of them, unlike the rest.
-            let prepared = if file.chunks.is_empty() {
-                if let Some(parent) = target.parent()
-                    && created.insert(parent.to_owned())
-                {
-                    scope
-                        .create_dir_all(parent)
-                        .map_err(|error| io_err(parent, error))?;
-                }
-                let handle = open_sized(&scope, &target, file.size)?;
-                Some(handle.metadata().map_or(0, |data| data.len()))
-            } else {
-                None
-            };
-            let index = files.len();
-            files.push(FileSlot {
-                path: target,
-                relative: file.path.clone(),
-                size: file.size,
-                prepared: Mutex::new(prepared),
-            });
-            for chunk in &file.chunks {
-                // Games often repeat content. Like Steam, fetch each distinct chunk once and write it
-                // everywhere it belongs.
-                let identity = (depot_id, chunk.sha, chunk.crc, chunk.uncompressed_len);
-                match by_content.entry(identity) {
-                    Entry::Occupied(entry) => chunks[*entry.get()].copies.push((index, chunk.offset)),
-                    Entry::Vacant(entry) => {
-                        entry.insert(chunks.len());
-                        chunks.push(ChunkTask {
-                            depot_id,
-                            chunk,
-                            copies: vec![(index, chunk.offset)],
-                        });
-                    }
+            let handle = open_sized(&scope, &target, file.size)?;
+            Some(handle.metadata().map_or(0, |data| data.len()))
+        } else {
+            None
+        };
+        let index = files.len();
+        files.push(FileSlot {
+            path: target,
+            relative: file.path.clone(),
+            size: file.size,
+            prepared: Mutex::new(prepared),
+        });
+        for chunk in &file.chunks {
+            // Games often repeat content. Like Steam, fetch each distinct chunk once and write it
+            // everywhere it belongs.
+            let identity = (depot_id, chunk.sha, chunk.crc, chunk.uncompressed_len);
+            match by_content.entry(identity) {
+                Entry::Occupied(entry) => chunks[*entry.get()].copies.push((index, chunk.offset)),
+                Entry::Vacant(entry) => {
+                    entry.insert(chunks.len());
+                    chunks.push(ChunkTask {
+                        depot_id,
+                        chunk,
+                        copies: vec![(index, chunk.offset)],
+                    });
                 }
             }
         }
@@ -675,6 +690,7 @@ impl Engine<'_> {
     /// because a decoder may still send one back for another try.
     fn fetch_chunks(&self, sender: mpsc::SyncSender<Fetched>) {
         let mut handles = FileHandles::default();
+        let mut scratch = Vec::new();
         while !self.stopped() && !self.finished() {
             let retry = lock(&self.retries).pop();
             let (index, attempt, copies) = match retry {
@@ -689,7 +705,7 @@ impl Engine<'_> {
                         std::thread::sleep(IDLE_WAIT);
                         continue;
                     }
-                    match self.copies_to_write(index, &mut handles) {
+                    match self.copies_to_write(index, &mut handles, &mut scratch) {
                         Ok(copies) => (index, 0, copies),
                         Err(error) => {
                             self.fail(error);
@@ -705,7 +721,7 @@ impl Engine<'_> {
             let task = &self.chunks[index];
             *lock(&self.current_file) = self.files[copies[0].0].relative.clone();
             if let Some(limiter) = &self.limiter
-                && !limiter.take(u64::from(task.chunk.compressed_len.max(1)), self.cancel)
+                && !limiter.take(u64::from(task.chunk.compressed_len.max(1)), || self.stopped())
             {
                 break;
             }
@@ -817,6 +833,7 @@ impl Engine<'_> {
         &self,
         index: usize,
         handles: &mut FileHandles,
+        scratch: &mut Vec<u8>,
     ) -> Result<Vec<(usize, u64)>, DepotDownloadError> {
         let task = &self.chunks[index];
         let chunk = task.chunk;
@@ -825,7 +842,9 @@ impl Engine<'_> {
             let had_bytes = self.prepare_file(file)?;
             let slot = &self.files[file];
             // Only a copy that was fully inside the old file can hold anything worth keeping.
-            if had_bytes >= offset + u64::from(chunk.uncompressed_len) {
+            if let Some(end) = offset.checked_add(u64::from(chunk.uncompressed_len))
+                && had_bytes >= end
+            {
                 let handle = handles.get(self, file)?;
                 let intact = chunk_on_disk_ok(
                     handle,
@@ -834,6 +853,7 @@ impl Engine<'_> {
                     chunk.uncompressed_len,
                     chunk.crc,
                     &slot.path,
+                    scratch,
                 )
                 .unwrap_or(false);
                 // The check reads the copy off the disk whether or not it turns out to be good.
@@ -854,7 +874,9 @@ impl Engine<'_> {
     fn fetch(&self, task: &ChunkTask) -> Result<(usize, Vec<u8>), DepotDownloadError> {
         let mut avoid = None;
         let mut last = None;
-        for _ in 0..CHUNK_ATTEMPTS.max(self.pool.len()) {
+        let mut not_found_attempts = 0usize;
+        let max_attempts = CHUNK_ATTEMPTS.max(self.pool.len()).min(MAXIMUM_CHUNK_ATTEMPTS);
+        for _ in 0..max_attempts {
             // Between attempts as well: a chunk no server wants to serve must not keep a pause
             // waiting for every server in the pool to time out in turn.
             if self.stopped() {
@@ -862,12 +884,11 @@ impl Engine<'_> {
             }
             let server = self.pool.pick(avoid);
             let started = Instant::now();
-            match self.cdn.fetch_chunk_cancellable(
-                self.pool.server(server),
-                task.depot_id,
-                task.chunk,
-                self.cancel,
-            ) {
+            match self
+                .cdn
+                .fetch_chunk_until(self.pool.server(server), task.depot_id, task.chunk, || {
+                    self.stopped()
+                }) {
                 Ok(body) => {
                     self.pool.record(server, body.len(), started.elapsed());
                     self.bytes_fetched.fetch_add(body.len() as u64, Ordering::Relaxed);
@@ -875,6 +896,15 @@ impl Engine<'_> {
                 }
                 // A stopped transfer says nothing about the server, so it keeps its score.
                 Err(CdnError::Cancelled) => return Err(DepotDownloadError::Cancelled),
+                Err(CdnError::Status(404)) => {
+                    self.pool.record_failure(server);
+                    avoid = Some(server);
+                    not_found_attempts += 1;
+                    last = Some(CdnError::Status(404));
+                    if not_found_attempts >= MAXIMUM_NOT_FOUND_ATTEMPTS.min(self.pool.len().max(1)) {
+                        break;
+                    }
+                }
                 Err(error) => {
                     self.pool.record_failure(server);
                     avoid = Some(server);
@@ -994,6 +1024,39 @@ impl FileHandles {
     }
 }
 
+/// Resolves non-directory files across `data.manifests`, deduplicating overlapping target paths
+/// with last-depot-wins semantics (matching Steam's overlay order) so two manifests never write or
+/// verify the same path concurrently.
+pub(crate) fn resolved_files<'a>(
+    data: &'a DepotData,
+    install_root: &Path,
+) -> Vec<(u32, &'a FileEntry, PathBuf)> {
+    let mut entries: Vec<(u32, &'a FileEntry, PathBuf)> = Vec::new();
+    let mut by_path: HashMap<PathBuf, usize> = HashMap::new();
+    for manifest in &data.manifests {
+        for file in &manifest.files {
+            if file.is_directory() {
+                continue;
+            }
+            let target = joined(install_root, &file.path);
+            #[cfg(windows)]
+            let key = PathBuf::from(target.to_string_lossy().to_lowercase());
+            #[cfg(not(windows))]
+            let key = target.clone();
+            match by_path.entry(key) {
+                Entry::Occupied(existing) => {
+                    entries[*existing.get()] = (manifest.depot_id, file, target);
+                }
+                Entry::Vacant(slot) => {
+                    slot.insert(entries.len());
+                    entries.push((manifest.depot_id, file, target));
+                }
+            }
+        }
+    }
+    entries
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -1021,6 +1084,19 @@ pub(crate) fn additional_space(data: &DepotData, install_root: &Path) -> u64 {
         .fold(0_u64, u64::saturating_add)
 }
 
+/// Leave a little headroom so the volume is not driven to exactly zero.
+const SPACE_HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
+
+fn format_bytes_human(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.1} GB", bytes as f64 / 1_000_000_000.0)
+    } else if bytes >= 1_000_000 {
+        format!("{:.0} MB", bytes as f64 / 1_000_000.0)
+    } else {
+        format!("{:.0} KB", (bytes as f64 / 1_000.0).max(1.0))
+    }
+}
+
 /// Fails early when the target volume clearly cannot hold `needed` bytes.
 ///
 /// Best-effort: if free space cannot be determined (an unusual filesystem, a platform without the
@@ -1029,9 +1105,7 @@ fn check_free_space(install_root: &Path, needed: u64) -> Result<(), DepotDownloa
     let Some(available) = available_space(install_root) else {
         return Ok(());
     };
-    // Leave a little headroom so the volume is not driven to exactly zero.
-    const HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
-    if available < needed.saturating_add(HEADROOM_BYTES) {
+    if available < needed.saturating_add(SPACE_HEADROOM_BYTES) {
         return Err(DepotDownloadError::NotEnoughSpace {
             path: install_root.to_path_buf(),
             needed,
@@ -1044,26 +1118,18 @@ fn check_free_space(install_root: &Path, needed: u64) -> Result<(), DepotDownloa
 #[cfg(windows)]
 fn available_space(path: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
     // `GetDiskFreeSpaceExW` wants a directory that exists; walk up until we find one, since the
     // install root itself may not have been created yet.
-    let existing = path.ancestors().find(|candidate| candidate.is_dir())?;
+    let absolute = std::path::absolute(path).ok()?;
+    let existing = absolute.ancestors().find(|candidate| candidate.is_dir())?;
     let mut wide: Vec<u16> = existing.as_os_str().encode_wide().collect();
     wide.push(0);
 
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetDiskFreeSpaceExW(
-            directory: *const u16,
-            free_bytes_available_to_caller: *mut u64,
-            total_bytes: *mut u64,
-            total_free_bytes: *mut u64,
-        ) -> i32;
-    }
-
     let mut available: u64 = 0;
-    // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call, and the three output
-    // pointers are valid, correctly aligned `u64` locals.
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path that outlives the call, and `available` is a
+    // valid aligned output pointer.
     let ok = unsafe {
         GetDiskFreeSpaceExW(
             wide.as_ptr(),
@@ -1098,14 +1164,14 @@ impl RateLimiter {
         }
     }
 
-    fn take(&self, bytes: u64, cancel: &AtomicBool) -> bool {
+    fn take(&self, bytes: u64, should_stop: impl Fn() -> bool) -> bool {
         let mut remaining = bytes as f64;
         while remaining > 0.0 {
-            if cancel.load(Ordering::Relaxed) {
+            if should_stop() {
                 return false;
             }
             let wait = {
-                let mut state = self.state.lock().unwrap();
+                let mut state = lock(&self.state);
                 let now = Instant::now();
                 let elapsed = now.duration_since(state.0).as_secs_f64();
                 let tokens = (state.1 + elapsed * self.max_bps).min(self.max_bps);
@@ -1134,15 +1200,22 @@ fn chunk_on_disk_ok(
     len: u32,
     expected_crc: u32,
     path: &Path,
+    buffer: &mut Vec<u8>,
 ) -> Result<bool, DepotDownloadError> {
-    if had_bytes < offset + u64::from(len) {
+    if len > MAXIMUM_CHUNK_BYTES {
         return Ok(false);
     }
-    let mut buffer = vec![0u8; len as usize];
-    if read_at(file, offset, &mut buffer, path).is_err() {
+    let Some(end) = offset.checked_add(u64::from(len)) else {
+        return Ok(false);
+    };
+    if had_bytes < end {
         return Ok(false);
     }
-    Ok(steam_adler_hash(&buffer) == expected_crc)
+    buffer.resize(len as usize, 0);
+    if read_at(file, offset, buffer, path).is_err() {
+        return Ok(false);
+    }
+    Ok(steam_adler_hash(buffer) == expected_crc)
 }
 
 /// Reads at an absolute offset without moving the file cursor first — one system call instead of a
@@ -1155,8 +1228,14 @@ fn read_at(
 ) -> Result<(), DepotDownloadError> {
     let mut done = 0;
     while done < buffer.len() {
-        let read = positioned_read(file, offset + done as u64, &mut buffer[done..])
-            .map_err(|source| io_err(path, source))?;
+        let read_offset = offset.checked_add(done as u64).ok_or_else(|| {
+            io_err(
+                path,
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "read offset overflow"),
+            )
+        })?;
+        let read =
+            positioned_read(file, read_offset, &mut buffer[done..]).map_err(|source| io_err(path, source))?;
         if read == 0 {
             return Err(io_err(
                 path,
@@ -1244,7 +1323,7 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         let cancel = std::sync::Arc::clone(cancel);
         std::thread::spawn(move || {
-            let _ = sender.send(RateLimiter::new(max_bps).take(bytes, &cancel));
+            let _ = sender.send(RateLimiter::new(max_bps).take(bytes, || cancel.load(Ordering::Relaxed)));
         });
         receiver
     }
@@ -1869,5 +1948,109 @@ mod tests {
             joined(root, "bin\\game.exe"),
             Path::new("/games/app/bin/game.exe")
         );
+    }
+
+    #[test]
+    fn overlapping_manifests_deduplicate_to_last_depot_without_corruption() {
+        let k1 = [1u8; 32];
+        let k2 = [2u8; 32];
+        let old_bytes = b"old-content-version-1-longer";
+        let new_bytes = b"new-v2";
+        let (c1, b1) = cdn_chunk(1, old_bytes, 0, &k1);
+        let (c2, b2) = cdn_chunk(2, new_bytes, 0, &k2);
+        let server = ChunkServer::start(HashMap::from([(c1.id_hex(), b1), (c2.id_hex(), b2)]), None);
+
+        let mut keys = DepotKeys::default();
+        keys.0.insert(1, k1);
+        keys.0.insert(2, k2);
+        let m1 = DepotManifest {
+            depot_id: 1,
+            manifest_gid: 1,
+            filenames_encrypted: false,
+            files: vec![FileEntry {
+                path: "shared.txt".into(),
+                size: old_bytes.len() as u64,
+                flags: 0,
+                chunks: vec![c1],
+            }],
+        };
+        let m2 = DepotManifest {
+            depot_id: 2,
+            manifest_gid: 2,
+            filenames_encrypted: false,
+            files: vec![FileEntry {
+                path: "shared.txt".into(),
+                size: new_bytes.len() as u64,
+                flags: 0,
+                chunks: vec![c2],
+            }],
+        };
+        let data = DepotData {
+            app_id: 1,
+            keys,
+            manifests: vec![m1, m2],
+            ..DepotData::default()
+        };
+        let root = tempfile::tempdir().unwrap();
+        let outcome = download_from(
+            &data,
+            root.path(),
+            &CdnClient::new().unwrap(),
+            vec![ContentServer {
+                host: server.host.clone(),
+                https: false,
+            }],
+            &AtomicBool::new(false),
+            4,
+            None,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(outcome.files_written, 1);
+        assert_eq!(std::fs::read(root.path().join("shared.txt")).unwrap(), new_bytes);
+
+        let verified =
+            super::super::verify::verify(&data, root.path(), &AtomicBool::new(false), 2, |_| {}).unwrap();
+        assert!(verified.is_complete());
+    }
+
+    #[test]
+    fn chunk_on_disk_ok_handles_offset_overflow_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bin");
+        std::fs::write(&path, b"abc").unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let mut scratch = Vec::new();
+        assert!(!chunk_on_disk_ok(&mut file, 3, u64::MAX, 16, 0, &path, &mut scratch).unwrap());
+    }
+
+    #[test]
+    fn not_enough_space_formats_mb_and_gb_clearly_and_wrong_key_has_single_spacing() {
+        let small = DepotDownloadError::NotEnoughSpace {
+            path: PathBuf::from("D:/Games"),
+            needed: 500_000_000,
+            available: 300_000_000,
+        }
+        .to_string();
+        assert!(!small.contains("0 GB"), "unexpected 0 GB in: {small}");
+        assert!(small.contains("MB"), "expected MB in: {small}");
+        assert!(
+            small.contains("256 MB headroom"),
+            "missing headroom hint: {small}"
+        );
+
+        let large = DepotDownloadError::NotEnoughSpace {
+            path: PathBuf::from("D:/Games"),
+            needed: 2_500_000_000,
+            available: 1_500_000_000,
+        }
+        .to_string();
+        assert!(
+            large.contains("2.8 GB") && large.contains("1.5 GB"),
+            "got: {large}"
+        );
+
+        let wrong_key = DepotDownloadError::WrongKey(vec![42]).to_string();
+        assert!(!wrong_key.contains("  "), "extra spaces in: {wrong_key}");
     }
 }

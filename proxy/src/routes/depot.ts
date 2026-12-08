@@ -19,9 +19,10 @@
 // (packageKeys.ts).
 
 import { Readable } from "node:stream";
-import type { FastifyInstance, FastifyBaseLogger, FastifyReply, preHandlerHookHandler } from "fastify";
+import type { FastifyInstance, FastifyBaseLogger, preHandlerHookHandler } from "fastify";
 import type { DepotPackageSourceName } from "../config.js";
 import { UpstreamError, type LuaResult, type SteamToolsClient } from "../upstream.js";
+import { sendUpstreamError } from "../routeError.js";
 import type { DepotBoxClient, RawStream } from "../depotbox.js";
 import type { RyuClient } from "../ryu.js";
 import type { CacheHit, FileCache } from "../fileCache.js";
@@ -29,8 +30,7 @@ import type { ProviderCooldown } from "../merged.js";
 import { MAXIMUM_PACKAGE_BYTES, requireZip } from "../packageCheck.js";
 import { cleanPackageLuas } from "../luaClean.js";
 import { repairPackageKeys, type AlternativeLua } from "../packageKeys.js";
-
-const APPID_PATTERN = /^[0-9]{1,10}$/;
+import { isValidAppId } from "../appId.js";
 
 // A package cached before this process started may predate Lua cleaning. Such a copy is cleaned as
 // it is served — cleaning is idempotent, so one already clean passes unchanged — until a fresh fetch
@@ -125,7 +125,7 @@ export function registerDepotRoutes(
     { preHandler: authHook, config: { rateLimit: { max: limits.rateMax, timeWindow: limits.rateWindowMs } } },
     async (req, reply) => {
       const { appid } = req.params;
-      if (!APPID_PATTERN.test(appid)) return reply.code(400).send({ error: "invalid_appid" });
+      if (!isValidAppId(appid)) return reply.code(400).send({ error: "invalid_appid" });
 
       if (sources.length === 0) {
         req.log.error("No depot package sources are enabled (PROVIDER_SOURCES).");
@@ -209,18 +209,8 @@ export function registerDepotRoutes(
         // fails its pipeline has already consumed part (or all) of the upstream stream, so replaying
         // it would send a silently truncated ZIP under a correct-looking Content-Length. A clean
         // error the client can retry is the only honest answer.
-        return sendError(reply, req.log, error, `depot package ${appid}`);
+        return sendUpstreamError(reply, req.log, error, `depot package ${appid}`);
       }
     },
   );
-}
-
-function sendError(reply: FastifyReply, log: FastifyBaseLogger, error: unknown, context: string): FastifyReply {
-  if (error instanceof UpstreamError) {
-    const status = error.status === 404 ? 404 : error.status === 504 ? 504 : 502;
-    log.warn({ context, upstreamStatus: error.status }, "Depot upstream error.");
-    return reply.code(status).send({ error: status === 404 ? "not_found" : "upstream_error" });
-  }
-  log.error({ err: error, context }, "Unexpected depot route error.");
-  return reply.code(502).send({ error: "upstream_error" });
 }

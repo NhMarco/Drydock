@@ -48,11 +48,13 @@ impl ChunkEntry {
     /// The lowercase hex chunk id used in the CDN URL `/depot/<depot>/chunk/<id>`.
     #[must_use]
     pub fn id_hex(&self) -> String {
-        let mut s = String::with_capacity(40);
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(40);
         for byte in self.sha {
-            s.push_str(&format!("{byte:02x}"));
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
         }
-        s
+        out
     }
 }
 
@@ -143,7 +145,7 @@ impl DepotManifest {
             let decrypted = symmetric_decrypt(&encrypted, depot_key)?;
             let end = decrypted.iter().position(|&b| b == 0).unwrap_or(decrypted.len());
             let name = std::str::from_utf8(&decrypted[..end]).map_err(|_| ManifestError::FilenameUtf8)?;
-            file.path = name.replace('\\', "/");
+            file.path = name.trim_end().replace('\\', "/");
         }
         self.filenames_encrypted = false;
         Ok(())
@@ -169,7 +171,7 @@ fn parse_metadata(bytes: &[u8]) -> Result<(u32, u64, bool), ManifestError> {
     let mut encrypted = false;
     while let Some((field, wire)) = pb.next_field()? {
         match (field, wire) {
-            (1, 0) => depot_id = pb.read_varint()? as u32,
+            (1, 0) => depot_id = u32::try_from(pb.read_varint()?).map_err(|_| ManifestError::BadProtobuf)?,
             (2, 0) => gid = pb.read_varint()?,
             (4, 0) => encrypted = pb.read_varint()? != 0,
             _ => pb.skip(wire)?,
@@ -208,7 +210,7 @@ fn parse_file_mapping(bytes: &[u8]) -> Result<FileEntry, ManifestError> {
                 path = String::from_utf8_lossy(pb.read_len_delimited()?).into_owned();
             }
             (2, 0) => size = pb.read_varint()?,
-            (3, 0) => flags = pb.read_varint()? as u32,
+            (3, 0) => flags = u32::try_from(pb.read_varint()?).map_err(|_| ManifestError::BadProtobuf)?,
             (6, 2) => {
                 let message = pb.read_len_delimited()?;
                 chunks.push(parse_chunk(message)?);
@@ -236,14 +238,20 @@ fn parse_chunk(bytes: &[u8]) -> Result<ChunkEntry, ManifestError> {
         match (field, wire) {
             (1, 2) => {
                 let raw = pb.read_len_delimited()?;
-                if raw.len() == 20 {
-                    sha.copy_from_slice(raw);
+                if raw.len() != 20 {
+                    return Err(ManifestError::BadProtobuf);
                 }
+                sha.copy_from_slice(raw);
             }
             (2, 5) => crc = pb.read_fixed32()?,
             (3, 0) => offset = pb.read_varint()?,
-            (4, 0) => uncompressed_len = pb.read_varint()? as u32,
-            (5, 0) => compressed_len = pb.read_varint()? as u32,
+            (4, 0) => {
+                uncompressed_len =
+                    u32::try_from(pb.read_varint()?).map_err(|_| ManifestError::BadProtobuf)?;
+            }
+            (5, 0) => {
+                compressed_len = u32::try_from(pb.read_varint()?).map_err(|_| ManifestError::BadProtobuf)?;
+            }
             _ => pb.skip(wire)?,
         }
     }
@@ -317,7 +325,7 @@ impl<'a> ProtoReader<'a> {
     }
 
     fn read_len_delimited(&mut self) -> Result<&'a [u8], ManifestError> {
-        let len = self.read_varint()? as usize;
+        let len = usize::try_from(self.read_varint()?).map_err(|_| ManifestError::BadProtobuf)?;
         let end = self.pos.checked_add(len).ok_or(ManifestError::BadProtobuf)?;
         let slice = self.data.get(self.pos..end).ok_or(ManifestError::BadProtobuf)?;
         self.pos = end;
@@ -497,5 +505,68 @@ pub(crate) mod tests {
         manifest.decrypt_filenames(&key).expect("decrypt names");
         assert!(!manifest.filenames_encrypted);
         assert_eq!(manifest.files[0].path, "data/level.pak");
+    }
+
+    #[test]
+    fn decrypts_encrypted_filenames_and_trims_trailing_whitespace() {
+        let key = [9u8; 32];
+        let iv = [4u8; 16];
+        let encrypted_name = super::super::crypto::symmetric_encrypt(b"data\\file.pak  \n", &key, &iv);
+        let field = BASE64.encode(&encrypted_name);
+        let mut mapping = Vec::new();
+        field_bytes(1, field.as_bytes(), &mut mapping);
+        field_varint(2, 10, &mut mapping);
+        let mut payload = Vec::new();
+        field_bytes(1, &mapping, &mut payload);
+        let mut metadata = Vec::new();
+        field_varint(1, 1, &mut metadata);
+        field_varint(2, 1, &mut metadata);
+        field_varint(4, 1, &mut metadata);
+        let mut bytes = Vec::new();
+        section(PAYLOAD_MAGIC, &payload, &mut bytes);
+        section(METADATA_MAGIC, &metadata, &mut bytes);
+        bytes.extend_from_slice(&END_MAGIC.to_le_bytes());
+
+        let mut manifest = DepotManifest::parse(&bytes).expect("parse");
+        manifest.decrypt_filenames(&key).expect("decrypt");
+        assert_eq!(manifest.files[0].path, "data/file.pak");
+    }
+
+    #[test]
+    fn rejects_invalid_chunk_sha_length() {
+        let mut chunk = Vec::new();
+        field_bytes(1, b"short", &mut chunk);
+        let mut mapping = Vec::new();
+        field_bytes(1, b"a.bin", &mut mapping);
+        field_bytes(6, &chunk, &mut mapping);
+        let mut payload = Vec::new();
+        field_bytes(1, &mapping, &mut payload);
+        let mut metadata = Vec::new();
+        field_varint(1, 1, &mut metadata);
+        field_varint(2, 1, &mut metadata);
+        let mut bytes = Vec::new();
+        section(PAYLOAD_MAGIC, &payload, &mut bytes);
+        section(METADATA_MAGIC, &metadata, &mut bytes);
+        bytes.extend_from_slice(&END_MAGIC.to_le_bytes());
+
+        assert!(matches!(
+            DepotManifest::parse(&bytes),
+            Err(ManifestError::BadProtobuf)
+        ));
+    }
+
+    #[test]
+    fn chunk_id_hex_formats_lowercase_40_chars() {
+        let entry = ChunkEntry {
+            sha: [
+                0x00, 0x0f, 0x10, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0x9a, 0xbc, 0xde, 0xf0,
+                0x11, 0x22, 0x33, 0x44, 0xff,
+            ],
+            crc: 0,
+            offset: 0,
+            uncompressed_len: 0,
+            compressed_len: 0,
+        };
+        assert_eq!(entry.id_hex(), "000f10abcdef01234567899abcdef011223344ff");
     }
 }

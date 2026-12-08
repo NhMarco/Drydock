@@ -52,19 +52,23 @@ export async function requireZip(
   if (raw.contentLength !== null && raw.contentLength > maximumBytes) refuse("is too large");
 
   const chunks = raw.stream[Symbol.asyncIterator]();
-  let head = Buffer.alloc(0);
+  const headChunks: Buffer[] = [];
+  let headLength = 0;
   let ended = false;
   // Enough for the signature, and — when the content has to be checked — enough of the archive to
   // see its entry names.
   const wanted = requireManifest ? CONTENT_SCAN_BYTES : ZIP_SIGNATURE.length;
-  while (head.length < wanted) {
+  while (headLength < wanted) {
     const next = await chunks.next();
     if (next.done) {
       ended = true;
       break;
     }
-    head = Buffer.concat([head, Buffer.from(next.value as Uint8Array)]);
+    const buf = Buffer.from(next.value as Uint8Array);
+    headChunks.push(buf);
+    headLength += buf.length;
   }
+  const head = headChunks.length === 1 ? headChunks[0]! : Buffer.concat(headChunks, headLength);
   if (!head.subarray(0, ZIP_SIGNATURE.length).equals(ZIP_SIGNATURE)) refuse("is not a ZIP archive");
   // Only decided for an archive read to its end: a bigger one is real content by any measure.
   if (requireManifest && ended && !entryNames(head).some((name) => name.toLowerCase().endsWith(".manifest"))) {

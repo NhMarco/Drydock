@@ -41,7 +41,10 @@ pub fn is_http_url(url: &str) -> bool {
 }
 
 fn strip_prefix_ignore_ascii_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
-    (value.len() >= prefix.len() && value[..prefix.len()].eq_ignore_ascii_case(prefix))
+    value
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
         .then(|| &value[prefix.len()..])
 }
 
@@ -73,6 +76,14 @@ mod tests {
         assert!(!is_http_url("https://"));
         assert!(!is_http_url("http:///no-host"));
         assert!(!is_http_url(""));
+    }
+
+    #[test]
+    fn rejects_non_ascii_urls_without_panicking() {
+        assert!(!is_http_url("ééééé"));
+        assert!(!is_http_url("https:/😀"));
+        assert!(!is_http_url("日本語リンク"));
+        assert!(is_http_url("HTTPS://example.com/über"));
     }
 
     #[test]

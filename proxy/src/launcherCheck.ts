@@ -7,10 +7,10 @@
 // A game is offered only once it is known to run from Steam alone: until its store page has been
 // read it is held back, so a launcher game can never slip through while Steam is slow or down.
 
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { FastifyBaseLogger } from "fastify";
-import { fetchWithDeadline, readBody, type Deadline } from "./http.js";
+import { fetchWithDeadline, readBody, releaseResponse, type Deadline } from "./http.js";
 
 export const LAUNCHERS = ["ea", "ubisoft", "rockstar"] as const;
 export type Launcher = (typeof LAUNCHERS)[number];
@@ -82,6 +82,7 @@ export class LauncherIndex {
   private readonly retryAfterMs: number;
   private readonly spacingMs: number;
   private readonly loaded: Promise<void>;
+  private readonly pendingAppIds = new Set<number>();
   private running: Promise<void> | null = null;
 
   constructor(private readonly options: LauncherIndexOptions) {
@@ -90,6 +91,11 @@ export class LauncherIndex {
     this.retryAfterMs = options.retryAfterMs ?? 10 * 60 * 1000;
     this.spacingMs = options.spacingMs ?? 1500;
     this.loaded = this.blocked.size === 0 ? Promise.resolve() : this.load();
+  }
+
+  /** Resolves once persisted verdicts have finished loading from disk. */
+  ready(): Promise<void> {
+    return this.loaded;
   }
 
   /** Whether a fix for `appid` may be offered. */
@@ -103,14 +109,27 @@ export class LauncherIndex {
   /** Reads the store pages of the games not known yet (or too long ago), one at a time, in the background. */
   check(appids: readonly number[]): Promise<void> {
     if (this.blocked.size === 0) return Promise.resolve();
-    if (this.running) return this.running;
+    if (this.running) {
+      for (const appid of appids) this.pendingAppIds.add(appid);
+      return this.running;
+    }
     this.running = this.loaded
-      .then(() => this.pass(appids))
+      .then(() => this.runLoop(appids))
       .catch((error) => this.options.log.warn({ err: error }, "Launcher check failed."))
       .finally(() => {
         this.running = null;
       });
     return this.running;
+  }
+
+  private async runLoop(initialAppIds: readonly number[]): Promise<void> {
+    let nextBatch: readonly number[] = initialAppIds;
+    while (nextBatch.length > 0) {
+      await this.pass(nextBatch);
+      if (this.pendingAppIds.size === 0) break;
+      nextBatch = [...this.pendingAppIds];
+      this.pendingAppIds.clear();
+    }
   }
 
   private due(appid: number, now: number): boolean {
@@ -123,20 +142,24 @@ export class LauncherIndex {
   private async pass(appids: readonly number[]): Promise<void> {
     const due = [...new Set(appids)].filter((appid) => this.due(appid, Date.now()));
     if (due.length === 0) return;
-    let changed = false;
+    let dirtySinceSave = 0;
     for (const [index, appid] of due.entries()) {
       if (index > 0) await new Promise((resolve) => setTimeout(resolve, this.spacingMs));
       try {
         const facts = await this.options.fetchFacts(appid);
         this.verdicts.set(appid, { launcher: facts ? launcherOf(facts) : null, checkedAt: Date.now() });
         this.failedAt.delete(appid);
-        changed = true;
+        dirtySinceSave += 1;
+        if (dirtySinceSave >= 10) {
+          await this.save();
+          dirtySinceSave = 0;
+        }
       } catch (error) {
         this.failedAt.set(appid, Date.now());
         this.options.log.warn({ err: error, appid }, "Could not read a fix game's store page.");
       }
     }
-    if (changed) await this.save();
+    if (dirtySinceSave > 0) await this.save();
     const held = due.filter((appid) => !this.allows(appid));
     this.options.log.info({ checked: due.length, held: held.length }, "Fix launcher check done.");
   }
@@ -162,8 +185,13 @@ export class LauncherIndex {
     const body = JSON.stringify(Object.fromEntries(this.verdicts));
     const temporary = `${this.options.file}.tmp`;
     await mkdir(dirname(this.options.file), { recursive: true });
-    await writeFile(temporary, body);
-    await rename(temporary, this.options.file);
+    try {
+      await writeFile(temporary, body);
+      await rename(temporary, this.options.file);
+    } catch (error) {
+      await rm(temporary, { force: true }).catch(() => {});
+      throw error;
+    }
   }
 }
 
@@ -177,8 +205,11 @@ export function steamStoreFacts(storeBase: string): (appid: number) => Promise<S
   return async (appid) => {
     const url = `${storeBase}/api/appdetails?appids=${appid}&l=english&cc=us`;
     const response = await fetchWithDeadline(url, {}, 15_000, STORE_DEADLINE);
-    if (!response.ok) throw STORE_DEADLINE.error(response.status, `Steam store answered ${response.status}.`);
-    const body = (await readBody(response.json(), STORE_DEADLINE)) as Record<string, { success?: boolean; data?: StoreFacts }>;
+    if (!response.ok) {
+      await releaseResponse(response);
+      throw STORE_DEADLINE.error(response.status, `Steam store answered ${response.status}.`);
+    }
+    const body = (await readBody(response.json(), STORE_DEADLINE, response)) as Record<string, { success?: boolean; data?: StoreFacts }>;
     const entry = body?.[String(appid)];
     if (!entry || typeof entry !== "object") throw new Error("Steam store answered without the game.");
     return entry.success && entry.data ? entry.data : null;

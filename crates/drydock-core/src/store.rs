@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -186,6 +187,7 @@ pub struct StoreFeatured {
     pub coming_soon: Vec<StoreCapsule>,
 }
 
+#[derive(Clone)]
 pub struct SteamStoreClient {
     client: Client,
     cache_directory: PathBuf,
@@ -580,18 +582,17 @@ fn read_featured(path: &Path) -> Result<StoreFeatured, SteamStoreError> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 
-fn write_featured(path: &Path, featured: &StoreFeatured) -> Result<(), SteamStoreError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| SteamStoreError::InvalidCachePath(path.to_path_buf()))?;
-    fs::create_dir_all(parent)?;
-    let temporary = path.with_extension(format!("{}.new", std::process::id()));
-    fs::write(&temporary, serde_json::to_vec(featured)?)?;
-    if path.exists() {
-        fs::remove_file(path)?;
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), SteamStoreError> {
+    if path.parent().is_none() {
+        return Err(SteamStoreError::InvalidCachePath(path.to_path_buf()));
     }
-    fs::rename(&temporary, path)?;
+    let bytes = serde_json::to_vec(value)?;
+    crate::safe_path::write_atomic(path, &bytes)?;
     Ok(())
+}
+
+fn write_featured(path: &Path, featured: &StoreFeatured) -> Result<(), SteamStoreError> {
+    write_json_atomic(path, featured)
 }
 
 /// Detects whether Steam declares Denuvo DRM for an app, returning its DRM notice verbatim.
@@ -625,13 +626,15 @@ fn load_json(client: &Client, url: &str) -> Result<Value, SteamStoreError> {
         break;
     }
     let response = response.ok_or(SteamStoreError::InvalidResponse("rate-limit response"))?;
-    if response
-        .content_length()
-        .is_some_and(|size| size > MAXIMUM_RESPONSE_BYTES as u64)
-    {
+    let expected = response.content_length();
+    if expected.is_some_and(|size| size > MAXIMUM_RESPONSE_BYTES as u64) {
         return Err(SteamStoreError::ResponseTooLarge);
     }
-    let bytes = response.bytes()?;
+    let mut bytes = Vec::with_capacity(
+        crate::safe_path::capacity_hint(expected.unwrap_or(0)).min(MAXIMUM_RESPONSE_BYTES),
+    );
+    let cap = (MAXIMUM_RESPONSE_BYTES as u64).saturating_add(1);
+    response.take(cap).read_to_end(&mut bytes)?;
     if bytes.len() > MAXIMUM_RESPONSE_BYTES {
         return Err(SteamStoreError::ResponseTooLarge);
     }
@@ -674,8 +677,17 @@ fn wait_for_request_turn() -> Result<(), SteamStoreError> {
             let mut gate = gate.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let now = Instant::now();
             match gate.cooldown_until {
-                // A 429 cooldown is still in force: wait it out before touching the bucket.
-                Some(until) if until > now => until - now,
+                // A 429 cooldown is still in force: fail immediately if it outlasts our gate wait
+                // rather than blocking the thread for 10s just to fail anyway.
+                Some(until) if until > now => {
+                    let remaining = until - now;
+                    if remaining > deadline.saturating_duration_since(now) {
+                        return Err(SteamStoreError::RateLimited {
+                            retry_after: remaining,
+                        });
+                    }
+                    remaining
+                }
                 _ => {
                     gate.cooldown_until = None;
                     let elapsed = now.duration_since(gate.last).as_secs_f64();
@@ -715,17 +727,7 @@ fn read_cache(path: &Path) -> Result<SteamStoreDetails, SteamStoreError> {
 }
 
 fn write_cache(path: &Path, details: &SteamStoreDetails) -> Result<(), SteamStoreError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| SteamStoreError::InvalidCachePath(path.to_path_buf()))?;
-    fs::create_dir_all(parent)?;
-    let temporary = path.with_extension(format!("{}.new", std::process::id()));
-    fs::write(&temporary, serde_json::to_vec(details)?)?;
-    if path.exists() {
-        fs::remove_file(path)?;
-    }
-    fs::rename(&temporary, path)?;
-    Ok(())
+    write_json_atomic(path, details)
 }
 
 /// The entry for `app_id` in an `appdetails` answer.
@@ -1022,7 +1024,7 @@ pub enum SteamStoreError {
     RateLimited { retry_after: Duration },
     #[error("invalid store cache path {0}")]
     InvalidCachePath(PathBuf),
-    #[error(transparent)]
+    #[error("{}", crate::proxy::format_network_error(.0, "Steam Store"))]
     Network(#[from] reqwest::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
@@ -1309,6 +1311,31 @@ mod tests {
                 "Massively Multiplayer".to_owned(),
                 "Early Access".to_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn rate_limit_gate_fails_fast_when_cooldown_exceeds_max_wait() {
+        let prev = {
+            let mut gate = request_gate()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let prev = gate.cooldown_until;
+            gate.cooldown_until = Some(Instant::now() + MAXIMUM_GATE_WAIT + Duration::from_secs(60));
+            prev
+        };
+        let started = Instant::now();
+        let result = wait_for_request_turn();
+        {
+            let mut gate = request_gate()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            gate.cooldown_until = prev;
+        }
+        assert!(matches!(result, Err(SteamStoreError::RateLimited { .. })));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "should fail fast without sleeping"
         );
     }
 }
