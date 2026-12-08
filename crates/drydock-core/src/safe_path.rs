@@ -56,7 +56,7 @@ pub fn is_portable_path_segment(segment: &str) -> bool {
         .unwrap_or_default()
         .trim_end()
         .to_ascii_uppercase();
-    if matches!(
+    !(matches!(
         stem.as_str(),
         "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
     ) || ["COM", "LPT"].iter().any(|prefix| {
@@ -66,10 +66,7 @@ pub fn is_portable_path_segment(segment: &str) -> bool {
                 "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
             )
         })
-    }) {
-        return false;
-    }
-    true
+    }))
 }
 
 /// Validate an entire relative path from remote metadata without silently rewriting it.
