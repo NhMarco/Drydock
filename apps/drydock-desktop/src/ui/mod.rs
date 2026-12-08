@@ -2685,10 +2685,8 @@ impl DrydockApp {
         self.status = "Signed out of Discord".into();
         self.status_error = false;
     }
-}
 
-impl eframe::App for DrydockApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    pub(in crate::ui) fn render_ui(&mut self, ui: &mut egui::Ui) {
         self.image_textures.forget_retired(ui.ctx());
         self.poll_dynamic_refresh();
         self.poll_uninstall();
@@ -2803,12 +2801,14 @@ impl eframe::App for DrydockApp {
             return;
         }
         if self.busy_label.is_none() {
+            // Read memory outside `context.input(...)`: `Context::input` takes an exclusive write
+            // lock on `ContextImpl`, so calling `egui_wants_keyboard_input` inside it deadlocks.
+            let wants_keyboard = context.egui_wants_keyboard_input();
             let (focus_search, alt_back, escape) = context.input(|input| {
                 let focus = input.modifiers.command
                     && (input.key_pressed(egui::Key::K) || input.key_pressed(egui::Key::F));
-                let alt_back = !context.egui_wants_keyboard_input()
-                    && input.modifiers.alt
-                    && input.key_pressed(egui::Key::ArrowLeft);
+                let alt_back =
+                    !wants_keyboard && input.modifiers.alt && input.key_pressed(egui::Key::ArrowLeft);
                 let escape = input.key_pressed(egui::Key::Escape);
                 (focus, alt_back, escape)
             });
@@ -2896,5 +2896,11 @@ impl eframe::App for DrydockApp {
         self.status_detail_window(&context);
         self.confirm_action_window(&context);
         self.busy_overlay(&context);
+    }
+}
+
+impl eframe::App for DrydockApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.render_ui(ui);
     }
 }

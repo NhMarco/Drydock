@@ -736,3 +736,19 @@ fn format_eta_handles_seconds_minutes_and_hours() {
         Some("~1h 1m left")
     );
 }
+
+#[test]
+fn open_app_frame_renders_without_context_deadlock() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    install_style(&ctx);
+    let mut app = DrydockApp::from_paths(ctx.clone(), PortablePaths::at(dir.path()), None, false);
+    app.login_gate = LoginGate::Open;
+
+    for page in [Page::Home, Page::Library, Page::Downloads, Page::Settings] {
+        app.page = page;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.render_ui(ui));
+        output.textures_delta.clear();
+    }
+}
