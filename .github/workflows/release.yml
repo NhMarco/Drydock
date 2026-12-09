@@ -98,8 +98,18 @@ jobs:
 
           product="Drydock"
           if [[ -f brand/brand.toml ]]; then
-            py_bin=$(command -v python3 || command -v python)
-            raw_name=$("$py_bin" -c 'import pathlib, tomllib; d = tomllib.loads(pathlib.Path("brand/brand.toml").read_text("utf-8")); print(str(d.get("name", "")).strip())')
+            py_bin=""
+            for candidate in python3 python; do
+              if "$candidate" -c 'import tomllib' >/dev/null 2>&1; then
+                py_bin="$candidate"
+                break
+              fi
+            done
+            if [[ -z "$py_bin" ]]; then
+              echo "::error::Python 3.11+ with tomllib is required to read brand/brand.toml" >&2
+              exit 1
+            fi
+            raw_name=$("$py_bin" -c 'import pathlib, tomllib; d = tomllib.loads(pathlib.Path("brand/brand.toml").read_text("utf-8")); print(str(d.get("name", "")).strip())' | tr -d '\r')
             if [[ -n "$raw_name" ]]; then
               product="$raw_name"
             fi

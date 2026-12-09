@@ -2579,16 +2579,23 @@ impl DrydockApp {
                             ));
                             self.discord_session = None;
                         }
-                        // Someone already let in stays in; a session the proxy refuses later still
-                        // brings the login back (`take_login_required`).
+                        // Someone already let in with online work running stays in (a session the
+                        // proxy refuses later still brings the login back via `take_login_required`).
+                        // Someone reconnecting from offline mode without a session goes straight to
+                        // sign-in instead of firing doomed startup requests first.
+                        let reconnecting_from_offline =
+                            self.login_gate == LoginGate::Open && !self.online_work_started;
                         let sign_in = offer.available
                             && self.discord_session.is_none()
-                            && self.login_gate != LoginGate::Open;
+                            && (self.login_gate != LoginGate::Open || !self.online_work_started);
                         self.login_offer = Some(offer);
                         if sign_in {
                             self.login_gate = LoginGate::SignIn;
                         } else {
                             self.open_app();
+                            if reconnecting_from_offline {
+                                self.start_update_check();
+                            }
                         }
                     }
                     // A build without a proxy, or a proxy without the login: nothing to sign in to.
@@ -2596,6 +2603,10 @@ impl DrydockApp {
                     Err(error) => {
                         if self.login_gate != LoginGate::Open {
                             self.login_gate = LoginGate::Offline(error);
+                        } else if !self.online_work_started {
+                            self.offline_mode = true;
+                            self.status = format!("Could not reconnect: {error}");
+                            self.status_error = true;
                         }
                     }
                 }
@@ -2604,6 +2615,10 @@ impl DrydockApp {
                 self.login_status_receiver = None;
                 if self.login_gate == LoginGate::Checking {
                     self.login_gate = LoginGate::Offline("Connection check ended unexpectedly.".into());
+                } else if !self.online_work_started {
+                    self.offline_mode = true;
+                    self.status = "Could not reconnect: connection check ended unexpectedly.".into();
+                    self.status_error = true;
                 }
             }
             Err(TryRecvError::Empty) => {}

@@ -752,3 +752,54 @@ fn open_app_frame_renders_without_context_deadlock() {
         output.textures_delta.clear();
     }
 }
+
+#[test]
+fn reconnect_failure_from_offline_restores_offline_mode_and_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = DrydockApp::from_paths(
+        egui::Context::default(),
+        PortablePaths::at(dir.path()),
+        None,
+        false,
+    );
+    app.open_app_offline();
+    app.offline_mode = false;
+    app.status = "Reconnecting…".into();
+    let (tx, rx) = mpsc::channel();
+    tx.send(Err("Could not reach the server".into())).expect("send");
+    app.login_status_receiver = Some(rx);
+
+    app.poll_login_status();
+
+    assert!(app.offline_mode);
+    assert!(app.status_error);
+    assert!(app.status.contains("Could not reconnect"));
+    assert_eq!(app.login_gate, LoginGate::Open);
+    assert!(!app.online_work_started);
+}
+
+#[test]
+fn reconnect_success_from_offline_without_session_opens_signin() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut app = DrydockApp::from_paths(
+        egui::Context::default(),
+        PortablePaths::at(dir.path()),
+        None,
+        false,
+    );
+    app.open_app_offline();
+    app.offline_mode = false;
+    let (tx, rx) = mpsc::channel();
+    tx.send(Ok(Some(drydock_core::proxy::LoginStatus {
+        available: true,
+        required: true,
+        user: None,
+    })))
+    .expect("send");
+    app.login_status_receiver = Some(rx);
+
+    app.poll_login_status();
+
+    assert_eq!(app.login_gate, LoginGate::SignIn);
+    assert!(!app.online_work_started);
+}
