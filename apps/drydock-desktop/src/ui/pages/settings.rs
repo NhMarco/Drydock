@@ -30,7 +30,7 @@ impl DrydockApp {
         );
         ui.add_space(10.0);
         if self.hubcap_key.is_some() {
-            if self.hubcap_usage.is_none() && self.hubcap_check.is_none() {
+            if !self.offline_mode && self.hubcap_usage.is_none() && self.hubcap_check.is_none() {
                 self.start_hubcap_check(None);
             }
             let (text, color) = match &self.hubcap_usage {
@@ -42,6 +42,7 @@ impl DrydockApp {
                     VERDIGRIS,
                 ),
                 Some(Err(error)) => (format!("Key saved · {error}"), AMBER),
+                None if self.offline_mode => ("Key saved · offline".to_owned(), MUTED),
                 None => ("Key saved · checking…".to_owned(), MUTED),
             };
             ui.label(RichText::new(text).size(12.0).color(color));
@@ -112,6 +113,9 @@ impl DrydockApp {
             self.update_prompt_open = true;
             return;
         }
+        if !self.require_online() {
+            return;
+        }
         self.manual_update_check = true;
         self.status = "Checking for updates…".into();
         self.status_error = false;
@@ -133,22 +137,9 @@ impl DrydockApp {
                 };
                 self.status_error = self.steam.root.is_none();
                 self.release_old_update_blocks();
-                if self
-                    .selected_app
-                    .is_some_and(|app_id| !self.manifests.iter().any(|manifest| manifest.app_id == app_id))
-                {
-                    self.selected_app = None;
-                    self.activation_request_code.clear();
-                    self.response_code = std::array::from_fn(|_| String::new());
-                }
             }
             Err(error) => {
                 self.manifests.clear();
-                self.selected_app = None;
-                self.activation_request_code.clear();
-                self.response_code = std::array::from_fn(|_| String::new());
-                self.verified_entitlement = None;
-                self.entitlement_success_app = None;
                 self.status = format!("Steam library could not be read: {error}");
                 self.status_error = true;
             }
@@ -408,8 +399,8 @@ impl DrydockApp {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(
-                        "Only applies to new downloads. A game Steam already has installed is always \
-                         updated where it is.",
+                        "Only applies to new downloads. Updates use the folder registered in your \
+                         library, or the Steam install when no folder is registered.",
                     )
                     .size(10.0)
                     .color(MUTED),
@@ -417,6 +408,38 @@ impl DrydockApp {
             });
 
             ui.add_space(16.0);
+            if cfg!(target_os = "linux") {
+                panel(ui, |ui| {
+                    section_label(ui, "WINDOWS GAMES ON LINUX");
+                    ui.label("Install Wine to launch downloaded Windows games. Each game keeps its own Wine environment.");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.wine_executable_draft)
+                            .hint_text("wine (default), or path to Wine executable"),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.add(ghost_button("BROWSE")).clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .set_title("Choose Wine executable")
+                                .pick_file()
+                        {
+                            self.wine_executable_draft = path.display().to_string();
+                        }
+                        if ui.add(primary_button("SAVE")).clicked() {
+                            let previous = std::mem::replace(
+                                &mut self.settings.wine_executable,
+                                self.wine_executable_draft.trim().to_owned(),
+                            );
+                            if self.persist_settings().is_err() {
+                                self.settings.wine_executable = previous;
+                            } else {
+                                self.status = "Wine executable saved".into();
+                                self.status_error = false;
+                            }
+                        }
+                    });
+                });
+                ui.add_space(16.0);
+            }
             panel(ui, |ui| {
                 ui.horizontal(|ui| {
                     section_label(ui, "STEAM FOLDER");

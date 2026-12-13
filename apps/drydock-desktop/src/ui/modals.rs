@@ -4,6 +4,9 @@ impl DrydockApp {
     /// Opens the source picker for an add or a download; the lookup of who has the game starts at
     /// once, and "Automatic" can be picked before it answers.
     pub(in crate::ui) fn open_source_picker(&mut self, app_id: u32, name: String, action: SourceAction) {
+        if !self.require_online() {
+            return;
+        }
         let hubcap_key = self.hubcap_key.clone();
         let receiver = self.spawn_with_repaint(move || source_report(app_id, hubcap_key));
         self.source_picker = Some(SourcePicker {

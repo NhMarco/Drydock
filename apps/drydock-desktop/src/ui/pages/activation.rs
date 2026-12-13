@@ -6,6 +6,9 @@ impl DrydockApp {
     /// game's install folder, on a background thread. The game may be installed by Steam or by the
     /// app's own downloader.
     pub(in crate::ui) fn apply_fix_for(&mut self, app_id: u32) {
+        if !self.require_online() {
+            return;
+        }
         if self.background_action.is_some() {
             self.status = "Another action is still running — apply the fix once it has finished.".into();
             self.status_error = true;
@@ -70,6 +73,9 @@ impl DrydockApp {
     /// launch executables, resolves the real install root by their relative path, then scans the
     /// root for crack/HV artifacts. On a clean folder it proceeds straight to code generation.
     pub(in crate::ui) fn start_activation_check(&mut self, app_id: u32, chosen: PathBuf) {
+        if !self.require_online() {
+            return;
+        }
         if self.activation_check_receiver.is_some()
             || self.activation_receiver.is_some()
             || self.activation_remove_receiver.is_some()
@@ -308,6 +314,9 @@ impl DrydockApp {
     }
 
     pub(in crate::ui) fn generate_activation_request(&mut self, app_id: u32) {
+        if !self.require_online() {
+            return;
+        }
         if self.activation_receiver.is_some() {
             return;
         }
@@ -325,6 +334,9 @@ impl DrydockApp {
     }
 
     pub(in crate::ui) fn verify_activation_response(&mut self, app_id: u32) {
+        if !self.require_online() {
+            return;
+        }
         if self.activation_verify_receiver.is_some() {
             return;
         }
@@ -431,7 +443,7 @@ impl DrydockApp {
     }
 
     /// Selects a game for activation: fills the search field with its name (collapsing the result
-    /// list), prefills the folder from Steam when installed, and resets any in-flight code state.
+    /// list), prefills the registered install folder, and resets any in-flight code state.
     pub(in crate::ui) fn select_activation_game(&mut self, app_id: u32) {
         let name = self
             .catalog_by_id
@@ -446,11 +458,8 @@ impl DrydockApp {
         self.verified_entitlement = None;
         self.entitlement_success_app = None;
         self.response_code = std::array::from_fn(|_| String::new());
-        self.activation_path = self
-            .manifests
-            .iter()
-            .find(|manifest| manifest.app_id == app_id)
-            .map(|manifest| manifest.install_dir().display().to_string())
+        self.activation_path = crate::downloads::installed_directory(&self.settings, &self.manifests, app_id)
+            .map(|path| path.display().to_string())
             .unwrap_or_default();
     }
 
@@ -815,6 +824,9 @@ impl DrydockApp {
     /// Runs the whole Ubisoft prepare sequence on a background thread (folder verify, magicfiles
     /// download + install, first launch, token_req.txt capture, activation-code generation).
     pub(in crate::ui) fn start_ubisoft_prepare(&mut self, app_id: u32, chosen: PathBuf) {
+        if !self.require_online() {
+            return;
+        }
         if self.ubisoft_prepare_receiver.is_some() || self.activation_verify_receiver.is_some() {
             return;
         }
@@ -864,6 +876,9 @@ impl DrydockApp {
     /// Downloads the bot's response token and installs its `token.ini` payload next to the game exe.
     /// Reuses the shared verify receiver/poll (the same signed-token install path as Steam).
     pub(in crate::ui) fn verify_ubisoft_response(&mut self, app_id: u32) {
+        if !self.require_online() {
+            return;
+        }
         if self.activation_verify_receiver.is_some() {
             return;
         }

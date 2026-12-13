@@ -265,6 +265,7 @@ impl DrydockApp {
                     disk_bps: 14_889_779.0,
                     peak_disk_bps: 15_728_640.0,
                     sample: None,
+                    completion_rate: Default::default(),
                     finished: None,
                 });
                 self.page = Page::Downloads;

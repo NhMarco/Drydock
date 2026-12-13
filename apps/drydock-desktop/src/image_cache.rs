@@ -393,6 +393,13 @@ impl BytesLoader for DiskImageCache {
             }
             _ => {}
         }
+        // Keep the URI retryable and prevent fallback to egui's HTTP loader while offline.
+        if ctx
+            .data(|data| data.get_temp::<bool>(eframe::egui::Id::new("drydock-offline")))
+            .unwrap_or(false)
+        {
+            return Ok(BytesPoll::Pending { size: None });
+        }
         state.entries.insert(uri.to_owned(), Entry::Pending);
         drop(state);
 
@@ -594,6 +601,20 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert_eq!(name.len(), 32, "expected a 16-byte hex digest, got {name}");
+    }
+
+    #[test]
+    fn offline_images_use_disk_without_queuing_a_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskImageCache::new(dir.path());
+        let ctx = Context::default();
+        ctx.data_mut(|data| data.insert_temp(eframe::egui::Id::new("drydock-offline"), true));
+        let cached = "https://cdn.example/cached.jpg";
+        let missing = "https://cdn.example/missing.jpg";
+        std::fs::write(cache.path_for(cached), b"cached art").unwrap();
+        assert!(matches!(cache.load(&ctx, cached), Ok(BytesPoll::Ready { .. })));
+        assert!(matches!(cache.load(&ctx, missing), Ok(BytesPoll::Pending { .. })));
+        assert!(!cache.state().entries.contains_key(missing));
     }
 
     #[test]

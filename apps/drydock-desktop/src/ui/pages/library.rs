@@ -361,6 +361,7 @@ impl DrydockApp {
             Some(LibraryAction::ApplyFix(app_id)) => self.apply_fix_for(app_id),
             Some(LibraryAction::CrackDrydock(app_id)) => self.crack_drydock_game(app_id),
             Some(LibraryAction::UninstallDrydock(app_id)) => self.uninstall_drydock_game(app_id),
+            Some(LibraryAction::ForgetDrydock(app_id)) => self.forget_game_confirmed(app_id),
             None => {}
         }
 
@@ -380,17 +381,27 @@ impl DrydockApp {
         }
         if let Some(path) = self.settings.launch_paths.get(&app_id).cloned() {
             let exe = PathBuf::from(&path);
-            let mut command = Command::new(&exe);
-            if let Some(parent) = exe.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-                command.current_dir(parent);
-            }
-            match command.spawn() {
+            let result = drydock_core::game_launch::game_command(
+                &exe,
+                app_id,
+                &self.settings.wine_executable,
+                &self.paths.settings_dir().join("wine-prefixes"),
+            )
+            .and_then(|mut command| command.spawn());
+            match result {
                 Ok(_) => {
                     self.status = "Launching the game".into();
                     self.status_error = false;
                 }
                 Err(error) => {
                     self.status = format!("The game could not be launched: {error}");
+                    if cfg!(target_os = "linux")
+                        && exe.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                    {
+                        self.status.push_str(
+                            ". Check the Wine executable in Settings and make sure Wine is installed.",
+                        );
+                    }
                     self.status_error = true;
                 }
             }
@@ -496,6 +507,9 @@ impl DrydockApp {
     /// late — Steam has already decided to fetch them itself. Restoring from the local store keeps a
     /// reinstall instant and works with no network at all.
     pub(in crate::ui) fn install_steam_game(&mut self, app_id: u32) {
+        if !self.require_online() {
+            return;
+        }
         let restored = match self.steam.root.clone() {
             Some(root) => restore_payload_into_steam(&self.payload_store, &root, app_id),
             None => Ok((false, 0)),
@@ -541,6 +555,53 @@ impl DrydockApp {
         if confirmed == rfd::MessageDialogResult::Yes {
             self.remove_app_from_steam(app_id);
         }
+    }
+
+    pub(in crate::ui) fn forget_game_confirmed(&mut self, app_id: u32) {
+        let name = self.app_display_name(app_id);
+        if rfd::MessageDialog::new()
+            .set_title("Remove from library")
+            .set_description(format!("Remove the local entry for \"{name}\"?\n\nAll game files and saves stay on disk. You can add the folder again later. A separate Steam entry, if present, stays available."))
+            .set_buttons(rfd::MessageButtons::YesNo).show() == rfd::MessageDialogResult::Yes
+        {
+            self.forget_registered_game(app_id);
+        }
+    }
+
+    pub(in crate::ui) fn forget_registered_game(&mut self, app_id: u32) {
+        if !self.settings.installed_games.contains_key(&app_id) {
+            return;
+        }
+        if self
+            .settings
+            .download_queue
+            .iter()
+            .any(|entry| entry.app_id == app_id)
+            || self
+                .download_job
+                .as_ref()
+                .is_some_and(|job| job.app_id == app_id && job.finished.is_none())
+            || self.background_action.is_some()
+            || self.uninstall_receiver.is_some()
+        {
+            self.status = "Finish the current operation and remove this game from the download queue before removing its library entry.".into();
+            self.status_error = true;
+            return;
+        }
+        let previous = self.settings.clone();
+        self.settings.installed_games.remove(&app_id);
+        self.settings.launch_paths.remove(&app_id);
+        self.settings.picked_executables.remove(&app_id);
+        if self.persist_settings().is_err() {
+            self.settings = previous;
+            return;
+        }
+        if self.library_selected == Some(app_id) {
+            self.library_selected = None;
+        }
+        self.fix_status_cache.remove(&app_id);
+        self.status = "Local library entry removed. Game files and saves were kept.".into();
+        self.status_error = false;
     }
 
     /// Deletes a Drydock-downloaded game's install folder asynchronously (after confirmation) and forgets it.
@@ -635,6 +696,9 @@ impl DrydockApp {
     /// install folder. Reuses the same generator as the Tools cracker (and the Tools panel's arch /
     /// loader / REFramework choices), just with the output fixed to this game's folder.
     pub(in crate::ui) fn crack_drydock_game(&mut self, app_id: u32) {
+        if !self.require_online() {
+            return;
+        }
         let Some(game) = self.settings.installed_games.get(&app_id).cloned() else {
             return;
         };
@@ -680,6 +744,9 @@ impl DrydockApp {
         root: PathBuf,
         picked: Option<String>,
     ) {
+        if !self.require_online() {
+            return;
+        }
         if self.emu_receiver.is_some() || self.crack_plan_receiver.is_some() {
             self.status = "A crack job is already running.".into();
             self.status_error = true;
@@ -707,6 +774,9 @@ impl DrydockApp {
         path: PathBuf,
         picked: Option<String>,
     ) {
+        if !self.require_online() {
+            return;
+        }
         if self.emu_receiver.is_some() || self.crack_plan_receiver.is_some() {
             self.status = "A crack job is already running.".into();
             self.status_error = true;
@@ -798,6 +868,9 @@ impl DrydockApp {
     /// Starts the "Add game to Drydock" flow: pick the game's folder. Picking one puts the Library into
     /// add-mode, where the user then says which game the folder is.
     pub(in crate::ui) fn begin_add_game(&mut self) {
+        if !self.require_online() {
+            return;
+        }
         if let Some(folder) = rfd::FileDialog::new()
             .set_title("Select the game's folder")
             .pick_folder()
@@ -811,6 +884,9 @@ impl DrydockApp {
     /// resolves the real game root inside the folder, and finds the launch `.exe` — exactly as the
     /// activation folder check does — so the game can be added to the Drydock library and played.
     pub(in crate::ui) fn start_add_game_detect(&mut self, app_id: u32, folder: PathBuf) {
+        if !self.require_online() {
+            return;
+        }
         if self.add_game_receiver.is_some() {
             return;
         }

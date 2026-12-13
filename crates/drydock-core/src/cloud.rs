@@ -21,6 +21,7 @@ use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -545,6 +546,8 @@ pub enum CloudError {
     PortInUse,
     #[error("the browser sign-in was not completed in time")]
     OAuthTimeout,
+    #[error("cloud sign-in cancelled")]
+    OAuthCancelled,
     #[error("the provider returned an authorization error: {0}")]
     OAuthDenied(String),
     #[error("the sign-in response could not be verified (state mismatch)")]
@@ -601,6 +604,45 @@ const OAUTH_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// capture the loopback redirect, exchange the code, write the DLL's encrypted token
 /// file, and return the settings to persist. `log` receives progress lines.
 pub fn authorize<F: Fn(&str)>(provider: CloudProvider, log: F) -> Result<CloudSettings, CloudError> {
+    let cancel = AtomicBool::new(false);
+    authorize_cancellable(provider, &cancel, |url| {
+        log("Opening your browser to sign in…");
+        if crate::opener::open_uri(url).is_err() {
+            log(&format!(
+                "Could not open a browser. Open this URL manually:\n{url}"
+            ));
+        }
+        log("Waiting for the sign-in to complete…");
+    })?
+    .save()
+}
+
+/// A completed exchange that has not changed the user's saved credentials yet.
+/// The UI saves this only after checking that the attempt was not cancelled.
+pub struct CloudAuthorization {
+    provider: CloudProvider,
+    token_path: PathBuf,
+    token_json: String,
+}
+
+impl CloudAuthorization {
+    pub fn save(self) -> Result<CloudSettings, CloudError> {
+        write_token_file(&self.token_path, self.token_json.as_bytes())?;
+        Ok(CloudSettings::OAuth {
+            provider: self.provider,
+            token_path: self.token_path.to_string_lossy().into_owned(),
+        })
+    }
+}
+
+/// Runs a cancellable browser flow. `show_link` receives the URL to open and display to the user.
+/// No credentials are persisted until the returned authorization is explicitly saved.
+pub fn authorize_cancellable<F: Fn(&str)>(
+    provider: CloudProvider,
+    cancel: &AtomicBool,
+    show_link: F,
+) -> Result<CloudAuthorization, CloudError> {
+    check_oauth_cancel(cancel)?;
     let client = match provider {
         CloudProvider::GoogleDrive => &GDRIVE,
         CloudProvider::OneDrive => &ONEDRIVE,
@@ -631,18 +673,12 @@ pub fn authorize<F: Fn(&str)>(provider: CloudProvider, log: F) -> Result<CloudSe
     };
 
     let auth_url = build_auth_url(client, provider, &redirect_uri, &state, &challenge);
-    log("Opening your browser to sign in…");
-    if crate::opener::open_uri(&auth_url).is_err() {
-        log(&format!(
-            "Could not open a browser. Open this URL manually:\n{auth_url}"
-        ));
-    }
-
-    log("Waiting for the sign-in to complete…");
-    let code = capture_authorization_code(&listener, &state)?;
-
-    log("Exchanging the authorization code for tokens…");
+    check_oauth_cancel(cancel)?;
+    show_link(&auth_url);
+    let code = capture_authorization_code(&listener, &state, cancel)?;
+    check_oauth_cancel(cancel)?;
     let tokens = exchange_code(client, provider, &code, &redirect_uri, &verifier)?;
+    check_oauth_cancel(cancel)?;
     if tokens.refresh_token.trim().is_empty() {
         return Err(CloudError::NoRefreshToken);
     }
@@ -653,13 +689,19 @@ pub fn authorize<F: Fn(&str)>(provider: CloudProvider, log: F) -> Result<CloudSe
         "refresh_token": tokens.refresh_token,
         "expires_at": expires_at,
     }))?;
-    write_token_file(&token_path, token_json.as_bytes())?;
-    log("Sign-in successful. Tokens saved; the DLL will refresh them automatically.");
-
-    Ok(CloudSettings::OAuth {
+    Ok(CloudAuthorization {
         provider,
-        token_path: token_path.to_string_lossy().into_owned(),
+        token_path,
+        token_json,
     })
+}
+
+fn check_oauth_cancel(cancel: &AtomicBool) -> Result<(), CloudError> {
+    if cancel.load(Ordering::Relaxed) {
+        Err(CloudError::OAuthCancelled)
+    } else {
+        Ok(())
+    }
 }
 
 fn build_auth_url(
@@ -746,10 +788,15 @@ fn exchange_code(
 /// Accept loopback connections until the OAuth redirect arrives; validate the CSRF
 /// `state` and return the authorization `code`. Non-OAuth hits (favicon, etc.) are
 /// answered and skipped. Bounded by [`OAUTH_TIMEOUT`].
-fn capture_authorization_code(listener: &TcpListener, expected_state: &str) -> Result<String, CloudError> {
+fn capture_authorization_code(
+    listener: &TcpListener,
+    expected_state: &str,
+    cancel: &AtomicBool,
+) -> Result<String, CloudError> {
     listener.set_nonblocking(true)?;
     let deadline = Instant::now() + OAUTH_TIMEOUT;
     loop {
+        check_oauth_cancel(cancel)?;
         if Instant::now() >= deadline {
             return Err(CloudError::OAuthTimeout);
         }
@@ -761,8 +808,9 @@ fn capture_authorization_code(listener: &TcpListener, expected_state: &str) -> R
             }
             Err(error) => return Err(error.into()),
         };
-        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        let target = match read_request_target(&mut stream) {
+        stream.set_read_timeout(Some(Duration::from_millis(250)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+        let target = match read_oauth_target(&mut stream, cancel)? {
             Some(target) => target,
             None => continue,
         };
@@ -795,6 +843,40 @@ fn capture_authorization_code(listener: &TcpListener, expected_state: &str) -> R
         );
         return code.ok_or(CloudError::OAuthStateMismatch);
     }
+}
+
+fn read_oauth_target(
+    stream: &mut std::net::TcpStream,
+    cancel: &AtomicBool,
+) -> Result<Option<String>, CloudError> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut buffer = [0_u8; 8192];
+    let mut filled = 0;
+    while filled < buffer.len() && Instant::now() < deadline {
+        check_oauth_cancel(cancel)?;
+        match stream.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return Ok(None),
+        }
+        if buffer[..filled].windows(2).any(|pair| pair == b"\r\n") {
+            let text = String::from_utf8_lossy(&buffer[..filled]);
+            return Ok(text
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .map(str::to_owned));
+        }
+    }
+    Ok(None)
 }
 
 /// Read just the request line and return the request target (e.g. `/callback?code=…`).
@@ -1057,6 +1139,58 @@ pub(crate) fn url_decode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_oauth_does_not_open_browser_or_wait_for_callback() {
+        let cancel = AtomicBool::new(true);
+        assert!(matches!(
+            authorize_cancellable(CloudProvider::GoogleDrive, &cancel, |_| panic!(
+                "cancelled flow opened browser"
+            )),
+            Err(CloudError::OAuthCancelled)
+        ));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        assert!(matches!(
+            capture_authorization_code(&listener, "state", &cancel),
+            Err(CloudError::OAuthCancelled)
+        ));
+    }
+
+    #[test]
+    fn oauth_callback_checks_state_and_accepts_a_valid_code() {
+        for (state, valid) in [("expected", true), ("other", false)] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            let worker = std::thread::spawn(move || {
+                capture_authorization_code(&listener, "expected", &AtomicBool::new(false))
+            });
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            write!(
+                stream,
+                "GET /callback?code=example&state={state} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            )
+            .unwrap();
+            let result = worker.join().unwrap();
+            if valid {
+                assert_eq!(result.unwrap(), "example");
+            } else {
+                assert!(matches!(result, Err(CloudError::OAuthStateMismatch)));
+            }
+        }
+    }
+
+    #[test]
+    fn abandoning_a_completed_authorization_preserves_existing_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tokens.json");
+        fs::write(&path, b"original credentials").unwrap();
+        drop(CloudAuthorization {
+            provider: CloudProvider::GoogleDrive,
+            token_path: path.clone(),
+            token_json: "unsaved credentials".into(),
+        });
+        assert_eq!(fs::read(path).unwrap(), b"original credentials");
+    }
 
     #[test]
     fn provider_keys_match_dll_parser() {

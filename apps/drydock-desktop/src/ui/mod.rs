@@ -8,7 +8,6 @@ pub(in crate::ui) use crate::unlocks::UnlockWrites;
 pub(in crate::ui) use std::collections::{HashMap, HashSet};
 pub(in crate::ui) use std::fs;
 pub(in crate::ui) use std::path::{Path, PathBuf};
-pub(in crate::ui) use std::process::Command;
 pub(in crate::ui) use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 pub(in crate::ui) use std::sync::mpsc::{self, Receiver, TryRecvError};
 pub(in crate::ui) use std::sync::{Arc, Mutex};
@@ -458,6 +457,7 @@ pub struct DrydockApp {
     /// Draft of the folder fresh Drydock downloads install into. Empty means "use Steam's
     /// `steamapps\common`", which is what Drydock did before the folder was configurable.
     pub(in crate::ui) games_directory_draft: String,
+    pub(in crate::ui) wine_executable_draft: String,
     /// Cache of the last validated draft path and its result, to avoid re-checking every frame.
     pub(in crate::ui) validated_steam_path: Option<(String, SteamDirValidation)>,
     /// Cache of the last validated games directory draft (`is_dir()` check).
@@ -598,7 +598,9 @@ pub struct DrydockApp {
     // Cloud tab (CloudRedirect): provider form + the background DLL download / OAuth sign-in.
     pub(in crate::ui) cloud: CloudForm,
     pub(in crate::ui) cloud_download_receiver: Option<Receiver<Result<DownloadedDll, String>>>,
-    pub(in crate::ui) cloud_oauth_receiver: Option<Receiver<Result<CloudSettings, String>>>,
+    pub(in crate::ui) cloud_oauth_receiver: Option<Receiver<Result<cloud::CloudAuthorization, String>>>,
+    pub(in crate::ui) cloud_oauth_cancel: Arc<AtomicBool>,
+    pub(in crate::ui) cloud_oauth_link: Arc<Mutex<Option<LoginLink>>>,
     /// Cached CloudRedirect DLL state — `dll_status` hashes the file, so it is refreshed on page
     /// switches and after cloud actions rather than read from the render loop. `None` = no Steam root.
     /// App IDs with an unlock Lua actually present in `<steam>/config/stplug-in`.
@@ -915,6 +917,7 @@ impl DrydockApp {
             |path| path.display().to_string(),
         );
         let games_directory_draft = settings.games_directory.clone();
+        let wine_executable_draft = settings.wine_executable.clone();
         let conflicts = detect_conflicting_software(steam.root.as_deref());
         // Prefer the cached Ryuu game list; otherwise show the small embedded catalog instantly
         // while the full list is fetched in the background.
@@ -981,6 +984,7 @@ impl DrydockApp {
             search: String::new(),
             steam_directory_draft,
             games_directory_draft,
+            wine_executable_draft,
             validated_steam_path: None,
             validated_games_path: None,
             library_cache: Vec::new(),
@@ -1069,6 +1073,8 @@ impl DrydockApp {
             cloud: CloudForm::default(),
             cloud_download_receiver: None,
             cloud_oauth_receiver: None,
+            cloud_oauth_cancel: Arc::new(AtomicBool::new(false)),
+            cloud_oauth_link: Arc::new(Mutex::new(None)),
             plugin_luas: std::collections::BTreeSet::new(),
             payload_store,
             cloud_dll_status: None,
@@ -1097,10 +1103,7 @@ impl DrydockApp {
         };
         if run_startup_tasks {
             app.release_old_update_blocks();
-            // Every start looks for an update and asks before installing one (`update_prompt_window`).
-            app.start_update_check();
             app.recompute_tags();
-            app.start_denuvo_refresh(false);
             // Nothing that talks to the proxy starts before the sign-in (`open_app`); first the proxy is
             // asked whether it wants one. A session saved by an earlier start comes back here, and with it
             // the login screen is skipped.
@@ -1205,6 +1208,9 @@ impl DrydockApp {
     }
 
     pub(in crate::ui) fn start_catalog_refresh(&mut self, force: bool) {
+        if self.offline_mode {
+            return;
+        }
         if self.catalog_receiver.is_some() {
             return;
         }
@@ -1241,6 +1247,9 @@ impl DrydockApp {
 
     /// Fetches Hubcap's library once a day while a key is saved; it costs nothing of the allowance.
     pub(in crate::ui) fn start_hubcap_catalog_refresh(&mut self, force: bool) {
+        if self.offline_mode {
+            return;
+        }
         let Some(key) = self.hubcap_key.clone() else {
             return;
         };
@@ -1290,6 +1299,9 @@ impl DrydockApp {
     /// Checks a Hubcap key with Hubcap — the one being added (`Some`), or else the saved one, for the
     /// line in Settings. Asking what is left of the day costs nothing.
     pub(in crate::ui) fn start_hubcap_check(&mut self, adding: Option<String>) {
+        if !self.require_online() {
+            return;
+        }
         let Some(key) = adding.clone().or_else(|| self.hubcap_key.clone()) else {
             return;
         };
@@ -1405,6 +1417,9 @@ impl DrydockApp {
     /// Fetches the "Denuvo Watch" curator list in the background (cached for a day). Falls back to
     /// any cached list if the network fetch fails, so the filter still works offline.
     pub(in crate::ui) fn start_denuvo_refresh(&mut self, force: bool) {
+        if self.offline_mode {
+            return;
+        }
         if self.denuvo_receiver.is_some() {
             return;
         }
@@ -1442,6 +1457,9 @@ impl DrydockApp {
     /// Loads the GitHub "Denuvo" fixes in the background (the DepotBox "online fix" API was removed —
     /// Drydock now only offers the build-locked Denuvo fixes from the MFB repo).
     pub(in crate::ui) fn start_fixes_refresh(&mut self) {
+        if self.offline_mode {
+            return;
+        }
         // A product that offers neither the Denuvo fix nor the cracked version never needs the list.
         if self.fixes_receiver.is_some() || !BRAND.features.uses_fix_list() {
             return;
@@ -1490,6 +1508,9 @@ impl DrydockApp {
     }
 
     pub(in crate::ui) fn start_repacks_refresh(&mut self) {
+        if self.offline_mode {
+            return;
+        }
         if self.repacks_receiver.is_some() || !BRAND.features.repacks {
             return;
         }
@@ -1611,6 +1632,9 @@ impl DrydockApp {
     /// Looks for a newer release in the background — at every start, without holding anything up.
     /// A verified download ends in the update dialog; nothing installs without the user's word.
     pub(in crate::ui) fn start_update_check(&mut self) {
+        if self.offline_mode {
+            return;
+        }
         if self.pending_update.is_some() || self.update_receiver.is_some() || !AppUpdater::can_self_update() {
             return;
         }
@@ -1751,6 +1775,9 @@ impl DrydockApp {
 
     /// Applies the fix a cracked download is waiting for, once nothing else runs in the background.
     pub(in crate::ui) fn apply_pending_fix(&mut self) {
+        if self.offline_mode {
+            return;
+        }
         if self.background_action.is_some() || !self.fixes_loaded {
             return;
         }
@@ -1771,6 +1798,9 @@ impl DrydockApp {
     /// Refreshes the Steam Service status in the background (remote manifest + local files). Not on a
     /// platform the service cannot run on, where checking would only download its Windows DLLs.
     pub(in crate::ui) fn refresh_service_status(&mut self) {
+        if self.offline_mode {
+            return;
+        }
         if !STEAM_SERVICE_SUPPORTED {
             return;
         }
@@ -1793,6 +1823,9 @@ impl DrydockApp {
 
     /// Installs or updates the Steam Service: stops Steam, installs the verified package, restarts.
     pub(in crate::ui) fn install_steam_service(&mut self) {
+        if !self.require_online() {
+            return;
+        }
         let Some(root) = self.steam_root_or_error("Steam was not found. Select its folder in Settings.")
         else {
             return;
@@ -1856,6 +1889,9 @@ impl DrydockApp {
     /// Adds the app's unlock and depot manifests to Steam, from `source` (the proxy's choice when
     /// `None`).
     pub(in crate::ui) fn add_app_to_steam(&mut self, app_id: u32, source: Option<DepotSource>) {
+        if !self.require_online() {
+            return;
+        }
         let Some(root) = self.steam_root_or_error("Steam was not found. Select its folder in Settings.")
         else {
             return;
@@ -1976,6 +2012,9 @@ impl DrydockApp {
     /// normal token Lua, pinning the game to the cracked build. Downloads and installs on a
     /// background thread; the game files themselves are applied separately via APPLY DENUVO FIX.
     pub(in crate::ui) fn add_cracked_to_steam(&mut self, app_id: u32) {
+        if !self.require_online() {
+            return;
+        }
         let Some(root) = self.steam_root_or_error("Steam was not found. Select its folder in Settings.")
         else {
             return;
@@ -2283,13 +2322,6 @@ impl DrydockApp {
                 self.plugin_luas = snapshot.plugin_luas;
                 if let Some(manifests) = snapshot.manifests {
                     self.manifests = manifests;
-                    if self.selected_app.is_some_and(|app_id| {
-                        !self.manifests.iter().any(|manifest| manifest.app_id == app_id)
-                    }) {
-                        self.selected_app = None;
-                        self.activation_request_code.clear();
-                        self.response_code = std::array::from_fn(|_| String::new());
-                    }
                 }
                 self.fix_status_cache.clear();
                 self.library_dirty = true;
@@ -2347,6 +2379,7 @@ impl DrydockApp {
         }
         let store = self.payload_store.clone();
         let fetch_attempted = self.manifest_fetch_attempted.clone();
+        let online = !self.offline_mode;
         self.manifest_guard_receiver = Some(self.spawn_with_repaint(move || {
             let mut restored = 0usize;
             let mut repaired = Vec::new();
@@ -2389,7 +2422,8 @@ impl DrydockApp {
             // upstream takes seconds for a small title and minutes for a large one, so retrying the
             // whole backlog at once would hammer a service that is most likely already struggling.
             // The sweep interval spaces the rest out on its own.
-            if let Some(app_id) = never_stored.into_iter().find(|id| !fetch_attempted.contains(id))
+            if online
+                && let Some(app_id) = never_stored.into_iter().find(|id| !fetch_attempted.contains(id))
                 && let Ok(proxy) = ProxyClient::new()
             {
                 attempted = Some(app_id);
@@ -2435,6 +2469,9 @@ impl DrydockApp {
     /// the background (Steam's executable list, checked against the files on disk) so the Play button
     /// under "Installed in Drydock" works.
     pub(in crate::ui) fn start_download_install_detect(&mut self, app_id: u32, name: String, root: PathBuf) {
+        if self.offline_mode {
+            return;
+        }
         let picked = self.settings.picked_executables.get(&app_id).cloned();
         let receiver = self.spawn_with_repaint(move || {
             fetch_windows_executables(app_id)
@@ -2522,10 +2559,13 @@ impl DrydockApp {
     pub(in crate::ui) fn open_app(&mut self) {
         self.login_gate = LoginGate::Open;
         self.offline_mode = false;
+        self.set_artwork_online(true);
         if self.online_work_started {
             return;
         }
         self.online_work_started = true;
+        self.start_update_check();
+        self.start_denuvo_refresh(false);
         self.start_catalog_refresh(false);
         self.start_hubcap_catalog_refresh(false);
         self.start_fixes_refresh();
@@ -2540,9 +2580,36 @@ impl DrydockApp {
     pub(in crate::ui) fn open_app_offline(&mut self) {
         self.login_gate = LoginGate::Open;
         self.offline_mode = true;
+        self.set_artwork_online(false);
+        // A late status/login response must not silently leave offline mode.
+        self.login_status_receiver = None;
+        self.login_cancel.store(true, Ordering::Relaxed);
+        self.login_receiver = None;
+        self.cancel_cloud_oauth();
+        self.pause_download();
         self.page = Page::Library;
         self.status = "Offline mode — showing your local library".into();
         self.status_error = false;
+    }
+
+    /// Gives an actionable explanation for online-only actions while offline.
+    pub(in crate::ui) fn require_online(&mut self) -> bool {
+        if self.offline_mode {
+            self.status = "This action needs a connection. Use RECONNECT to leave offline mode.".into();
+            self.status_error = true;
+            false
+        } else {
+            true
+        }
+    }
+
+    fn set_artwork_online(&self, online: bool) {
+        self.ctx
+            .data_mut(|data| data.insert_temp(egui::Id::new("drydock-offline"), !online));
+        self.header_resolver.online.store(online, Ordering::Relaxed);
+        if !online {
+            self.header_resolver.cancel_pending();
+        }
     }
 
     /// Leaves offline mode and resumes online checks (sign-in if needed, otherwise start-up jobs).
@@ -2585,7 +2652,7 @@ impl DrydockApp {
                         // sign-in instead of firing doomed startup requests first.
                         let reconnecting_from_offline =
                             self.login_gate == LoginGate::Open && !self.online_work_started;
-                        let sign_in = offer.available
+                        let sign_in = offer.required
                             && self.discord_session.is_none()
                             && (self.login_gate != LoginGate::Open || !self.online_work_started);
                         self.login_offer = Some(offer);
@@ -2628,6 +2695,9 @@ impl DrydockApp {
     /// Starts the Discord sign-in: the browser opens at the proxy's login page and comes back to
     /// this machine when the user has allowed it (`drydock_core::login`).
     pub(in crate::ui) fn start_discord_login(&mut self) {
+        if !self.require_online() {
+            return;
+        }
         if self.login_receiver.is_some() {
             return;
         }
@@ -2696,12 +2766,18 @@ impl DrydockApp {
     pub(in crate::ui) fn sign_out(&mut self) {
         drydock_core::login::forget_session(&drydock_core::login::session_path(&self.paths.settings_dir()));
         self.discord_session = None;
-        self.login_gate = LoginGate::SignIn;
+        self.login_gate =
+            if !self.offline_mode && self.login_offer.as_ref().is_some_and(|offer| offer.required) {
+                LoginGate::SignIn
+            } else {
+                LoginGate::Open
+            };
         self.status = "Signed out of Discord".into();
         self.status_error = false;
     }
 
     pub(in crate::ui) fn render_ui(&mut self, ui: &mut egui::Ui) {
+        self.set_artwork_online(!self.offline_mode);
         self.image_textures.forget_retired(ui.ctx());
         self.poll_dynamic_refresh();
         self.poll_uninstall();
@@ -2732,7 +2808,7 @@ impl DrydockApp {
         self.poll_login();
         // A proxy answer that a sign-in is needed, from whichever request ran into it: the session
         // ran out or was revoked, so the user signs in again.
-        if drydock_core::login::take_login_required() && self.login_receiver.is_none() {
+        if drydock_core::login::take_login_required() && !self.offline_mode && self.login_receiver.is_none() {
             drydock_core::login::forget_session(&drydock_core::login::session_path(
                 &self.paths.settings_dir(),
             ));

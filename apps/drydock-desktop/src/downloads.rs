@@ -26,15 +26,15 @@ pub(crate) fn installed_directory(
     manifests: &[drydock_core::SteamManifest],
     app_id: u32,
 ) -> Option<PathBuf> {
-    manifests
-        .iter()
-        .find(|manifest| manifest.app_id == app_id)
-        .map(drydock_core::SteamManifest::install_dir)
+    settings
+        .installed_games
+        .get(&app_id)
+        .map(|game| PathBuf::from(&game.install_dir))
         .or_else(|| {
-            settings
-                .installed_games
-                .get(&app_id)
-                .map(|game| PathBuf::from(&game.install_dir))
+            manifests
+                .iter()
+                .find(|manifest| manifest.app_id == app_id)
+                .map(drydock_core::SteamManifest::install_dir)
         })
 }
 /// A running (or just-finished) depot download or verify, driven by a background thread.
@@ -66,8 +66,41 @@ pub(crate) struct DownloadJob {
     pub(crate) disk_bps: f64,
     pub(crate) peak_disk_bps: f64,
     pub(crate) sample: Option<(Instant, u64, u64)>,
+    pub(crate) completion_rate: CompletionRate,
     /// `Some` once the job ended: `Ok(summary)` or `Err(message)`.
     pub(crate) finished: Option<Result<String, String>>,
+}
+
+/// ETA follows completed uncompressed bytes, including already-valid chunks, independently of
+/// compressed network traffic. A stage/total change starts a fresh measurement.
+#[derive(Default)]
+pub(crate) struct CompletionRate {
+    sample: Option<(Instant, drydock_core::DownloadStage, u64, u64)>,
+    pub(crate) bps: f64,
+}
+
+impl CompletionRate {
+    pub(crate) fn observe(&mut self, now: Instant, progress: &DownloadProgress) {
+        if let Some((then, stage, done, total)) = self.sample
+            && stage == progress.stage
+            && total == progress.total_bytes
+            && progress.done_bytes >= done
+        {
+            let elapsed = now.duration_since(then).as_secs_f64();
+            if elapsed < 0.5 {
+                return;
+            }
+            let rate = progress.done_bytes.saturating_sub(done) as f64 / elapsed;
+            self.bps = if self.bps == 0.0 {
+                rate
+            } else {
+                self.bps * 0.6 + rate * 0.4
+            };
+        } else {
+            self.bps = 0.0;
+        }
+        self.sample = Some((now, progress.stage, progress.done_bytes, progress.total_bytes));
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -121,7 +154,7 @@ fn claim(state: &AtomicU8, to: u8) -> bool {
 
 /// Where a depot download for `app_id` writes.
 ///
-/// A known install always wins — the folder Steam tracks, else the one registered in Drydock's
+/// A known install always wins — the folder registered in Drydock's library, else Steam's
 /// library (see [`installed_directory`]) — so an update or repair lands on the existing files rather
 /// than starting a second copy elsewhere. Only a fresh install is free to choose, and then Drydock's
 /// configured games folder takes precedence over Steam's `steamapps\common`. The worker reports the
@@ -358,6 +391,34 @@ pub(crate) fn human_bytes(bytes: u64) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn completion_rate_counts_uncompressed_and_cached_bytes_and_resets_on_stage_change() {
+        let now = Instant::now();
+        let mut rate = CompletionRate::default();
+        let mut tick = DownloadProgress {
+            app_id: 42,
+            stage: drydock_core::DownloadStage::Downloading,
+            done_bytes: 0,
+            total_bytes: 100_000_000,
+            network_bytes: 0,
+            disk_bytes: 0,
+            current_file: String::new(),
+        };
+        rate.observe(now, &tick);
+        tick.done_bytes = 10_000_000;
+        tick.network_bytes = 1_000_000;
+        rate.observe(now + std::time::Duration::from_secs(1), &tick);
+        assert_eq!(rate.bps, 10_000_000.0);
+        // The next chunk was already present: progress advances without any network bytes.
+        tick.done_bytes = 20_000_000;
+        rate.observe(now + std::time::Duration::from_secs(2), &tick);
+        assert_eq!(rate.bps, 10_000_000.0);
+        tick.stage = drydock_core::DownloadStage::Verifying;
+        tick.done_bytes = 0;
+        rate.observe(now + std::time::Duration::from_secs(3), &tick);
+        assert_eq!(rate.bps, 0.0);
+    }
+
+    #[test]
     fn manually_registered_directory_survives_standard_folder_change() {
         let mut settings = drydock_core::Settings::default();
         settings.installed_games.insert(
@@ -375,6 +436,40 @@ mod tests {
             Some(PathBuf::from("custom/game"))
         );
     }
+    #[test]
+    fn registered_install_wins_over_a_second_steam_copy() {
+        let mut settings = drydock_core::Settings::default();
+        let manifest = drydock_core::SteamManifest {
+            app_id: 1,
+            name: "Game".into(),
+            install_dir_name: "Game".into(),
+            library_path: "steam-library".into(),
+            manifest_path: "appmanifest_1.acf".into(),
+            state_flags: 4,
+            bytes_to_download: 0,
+            bytes_downloaded: 0,
+            bytes_to_stage: 0,
+            bytes_staged: 0,
+            size_on_disk: None,
+        };
+        let steam_dir = manifest.install_dir();
+        settings.installed_games.insert(
+            1,
+            drydock_core::InstalledGame {
+                name: "Game".into(),
+                install_dir: "custom/game".into(),
+                cracked: false,
+                source: String::new(),
+            },
+        );
+        assert_eq!(
+            installed_directory(&settings, std::slice::from_ref(&manifest), 1),
+            Some(PathBuf::from("custom/game"))
+        );
+        settings.installed_games.clear();
+        assert_eq!(installed_directory(&settings, &[manifest], 1), Some(steam_dir));
+    }
+
     #[test]
     fn a_job_is_either_let_go_of_or_running_but_never_both() {
         // The UI got there first: the thread must not start writing into a folder the user may

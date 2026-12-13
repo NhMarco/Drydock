@@ -50,6 +50,9 @@ impl DrydockApp {
     }
 
     pub(in crate::ui) fn start_cloud_download(&mut self) {
+        if !self.require_online() {
+            return;
+        }
         if self.cloud_download_receiver.is_some() {
             return;
         }
@@ -104,14 +107,44 @@ impl DrydockApp {
     }
 
     pub(in crate::ui) fn start_cloud_oauth(&mut self, provider: CloudProvider) {
+        if !self.require_online() {
+            return;
+        }
         if self.cloud_oauth_receiver.is_some() {
             return;
         }
         self.status = format!("Opening {} sign-in in your browser…", provider.display_name());
         self.status_error = false;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cloud_oauth_cancel = Arc::clone(&cancel);
+        let link = Arc::new(Mutex::new(None));
+        self.cloud_oauth_link = Arc::clone(&link);
+        let ctx = self.ctx.clone();
         self.cloud_oauth_receiver = Some(self.spawn_with_repaint(move || {
-            cloud::authorize(provider, |_| {}).map_err(|error| error.to_string())
+            cloud::authorize_cancellable(provider, &cancel, |url| {
+                let browser_error = open_link(url).err().map(|error| error.to_string());
+                if let Ok(mut shown) = link.lock() {
+                    *shown = Some(LoginLink {
+                        url: url.to_owned(),
+                        browser_error,
+                        copied: false,
+                    });
+                }
+                ctx.request_repaint();
+            })
+            .map_err(|error| error.to_string())
         }));
+    }
+
+    pub(in crate::ui) fn cancel_cloud_oauth(&mut self) {
+        if self.cloud_oauth_receiver.is_some() {
+            self.cloud_oauth_cancel.store(true, Ordering::Relaxed);
+            self.status = "Cancelling cloud sign-in…".into();
+            self.status_error = false;
+        }
+        if let Ok(mut link) = self.cloud_oauth_link.lock() {
+            *link = None;
+        }
     }
 
     /// Poll the background OAuth sign-in; on success persist the provider config.
@@ -122,7 +155,16 @@ impl DrydockApp {
         match receiver.try_recv() {
             Ok(result) => {
                 self.cloud_oauth_receiver = None;
+                if let Ok(mut link) = self.cloud_oauth_link.lock() {
+                    *link = None;
+                }
+                if self.cloud_oauth_cancel.load(Ordering::Relaxed) {
+                    self.status = "Cloud sign-in cancelled. Saved configuration was kept.".into();
+                    self.status_error = false;
+                    return;
+                }
                 match result
+                    .and_then(|authorization| authorization.save().map_err(|error| error.to_string()))
                     .and_then(|settings| cloud::write_settings(&settings).map_err(|error| error.to_string()))
                 {
                     Ok(()) => {
@@ -139,6 +181,11 @@ impl DrydockApp {
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
                 self.cloud_oauth_receiver = None;
+                if let Ok(mut link) = self.cloud_oauth_link.lock() {
+                    *link = None;
+                }
+                self.status = "Cloud sign-in ended unexpectedly. Please try again.".into();
+                self.status_error = true;
             }
         }
     }
@@ -244,21 +291,27 @@ impl DrydockApp {
                     );
                     ui.add_space(6.0);
                 }
-                egui::ComboBox::from_id_salt("cloud_provider")
-                    .selected_text(self.cloud.provider.display_name())
-                    .width(280.0)
-                    .show_ui(ui, |ui| {
-                        for provider in [
-                            CloudProvider::Folder,
-                            CloudProvider::LocalOnly,
-                            CloudProvider::GoogleDrive,
-                            CloudProvider::OneDrive,
-                            CloudProvider::S3,
-                            CloudProvider::R2,
-                        ] {
-                            ui.selectable_value(&mut self.cloud.provider, provider, provider.display_name());
-                        }
-                    });
+                ui.add_enabled_ui(self.cloud_oauth_receiver.is_none(), |ui| {
+                    egui::ComboBox::from_id_salt("cloud_provider")
+                        .selected_text(self.cloud.provider.display_name())
+                        .width(280.0)
+                        .show_ui(ui, |ui| {
+                            for provider in [
+                                CloudProvider::Folder,
+                                CloudProvider::LocalOnly,
+                                CloudProvider::GoogleDrive,
+                                CloudProvider::OneDrive,
+                                CloudProvider::S3,
+                                CloudProvider::R2,
+                            ] {
+                                ui.selectable_value(
+                                    &mut self.cloud.provider,
+                                    provider,
+                                    provider.display_name(),
+                                );
+                            }
+                        });
+                });
                 ui.add_space(10.0);
 
                 match self.cloud.provider {
@@ -329,6 +382,58 @@ impl DrydockApp {
                                     .size(11.0)
                                     .color(ACCENT_SOFT),
                             );
+                            let cancelling = self.cloud_oauth_cancel.load(Ordering::Relaxed);
+                            if !cancelling {
+                                let link = self.cloud_oauth_link.lock().ok().and_then(|link| link.clone());
+                                if let Some(link) = link {
+                                    if let Some(error) = &link.browser_error {
+                                        ui.label(
+                                            RichText::new(format!("Browser could not be opened: {error}"))
+                                                .color(AMBER),
+                                        );
+                                    }
+                                    ui.label("Open this sign-in link in your preferred browser:");
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(ghost_button(if link.copied {
+                                                "LINK COPIED"
+                                            } else {
+                                                "COPY LINK"
+                                            }))
+                                            .clicked()
+                                        {
+                                            ui.ctx().copy_text(link.url.clone());
+                                            if let Ok(mut shown) = self.cloud_oauth_link.lock()
+                                                && let Some(shown) = shown.as_mut()
+                                            {
+                                                shown.copied = true;
+                                            }
+                                        }
+                                        if ui.add(ghost_button("OPEN BROWSER")).clicked() {
+                                            let error =
+                                                open_link(&link.url).err().map(|error| error.to_string());
+                                            if let Ok(mut shown) = self.cloud_oauth_link.lock()
+                                                && let Some(shown) = shown.as_mut()
+                                            {
+                                                shown.browser_error = error;
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                            if ui
+                                .add_enabled(
+                                    !cancelling,
+                                    ghost_button(if cancelling {
+                                        "CANCELLING…"
+                                    } else {
+                                        "CANCEL SIGN-IN"
+                                    }),
+                                )
+                                .clicked()
+                            {
+                                self.cancel_cloud_oauth();
+                            }
                         }
                     }
                 }
@@ -530,6 +635,9 @@ impl DrydockApp {
     /// The Tools cracker: the game's exe is confirmed first — found in the folder for a deploy
     /// (`prepare_crack`), in the game's depot file list for a ZIP (`prepare_zip_crack`).
     pub(in crate::ui) fn start_emu_crack(&mut self, output: EmuOutput) {
+        if !self.require_online() {
+            return;
+        }
         let Ok(app_id) = self.emu_appid.trim().parse::<u32>() else {
             return;
         };
@@ -592,6 +700,9 @@ impl DrydockApp {
 
     /// Force-refreshes the cached emu toolchain (Cold Client Loader / gbe_fork binaries).
     pub(in crate::ui) fn start_emu_toolchain_refresh(&mut self) {
+        if !self.require_online() {
+            return;
+        }
         if self.emu_receiver.is_some() {
             return;
         }

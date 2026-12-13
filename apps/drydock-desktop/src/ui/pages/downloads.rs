@@ -23,6 +23,9 @@ impl DrydockApp {
         source: Option<DepotSource>,
         root: Option<PathBuf>,
     ) {
+        if !self.require_online() {
+            return;
+        }
         let steam_root = self.steam.root.clone();
         let installed_dir =
             root.or_else(|| crate::downloads::installed_directory(&self.settings, &self.manifests, app_id));
@@ -89,6 +92,7 @@ impl DrydockApp {
             disk_bps: 0.0,
             peak_disk_bps: 0.0,
             sample: None,
+            completion_rate: Default::default(),
             finished: None,
         });
     }
@@ -98,23 +102,29 @@ impl DrydockApp {
     ///
     /// The ordering rules themselves live in core (and are unit-tested there); this is only the part
     /// that owns threads and the settings file.
-    pub(in crate::ui) fn apply_queue_effect(&mut self, effect: QueueEffect, switching_status: &str) {
+    pub(in crate::ui) fn apply_queue_effect(
+        &mut self,
+        effect: QueueEffect,
+        switching_status: &str,
+        previous: Vec<QueuedDownload>,
+    ) -> bool {
+        if effect != QueueEffect::Unchanged && self.persist_settings().is_err() {
+            self.settings.download_queue = previous;
+            return false;
+        }
         match effect {
             QueueEffect::Unchanged => {}
-            QueueEffect::PersistOnly => {
-                let _ = self.persist_settings();
-            }
+            QueueEffect::PersistOnly => {}
             QueueEffect::StartFront => {
-                let _ = self.persist_settings();
                 self.download_paused = false;
                 self.download_error = None;
                 self.start_front_download();
             }
             QueueEffect::SwitchToFront => {
-                let _ = self.persist_settings();
                 self.switch_or_start(switching_status);
             }
         }
+        true
     }
 
     /// Adds a game to the persistent download queue and starts it when nothing else is downloading.
@@ -127,7 +137,11 @@ impl DrydockApp {
         cracked: bool,
         source: Option<DepotSource>,
     ) {
+        if !self.require_online() {
+            return;
+        }
         let busy = self.download_running() || self.download_paused;
+        let previous = self.settings.download_queue.clone();
         let effect = download_queue::enqueue(
             &mut self.settings.download_queue,
             QueuedDownload {
@@ -138,23 +152,28 @@ impl DrydockApp {
             },
             busy,
         );
+        if !self.apply_queue_effect(effect, "Switching download…", previous) {
+            return;
+        }
         match effect {
             QueueEffect::Unchanged => {
                 self.status = format!("{name} is already in the download queue.");
                 self.status_error = false;
             }
             QueueEffect::PersistOnly => {
-                let _ = self.persist_settings();
                 self.status = format!("Queued {name} for download.");
                 self.status_error = false;
             }
-            _ => self.apply_queue_effect(effect, "Switching download…"),
+            _ => {}
         }
     }
 
     /// Starts (or resumes) the download at the front of the queue. The depot engine skips chunks that
     /// already verify on disk, so this resumes an interrupted download where it left off.
     pub(in crate::ui) fn start_front_download(&mut self) {
+        if self.offline_mode {
+            return;
+        }
         if self.download_running() {
             return;
         }
@@ -181,6 +200,9 @@ impl DrydockApp {
 
     /// Runs a one-off verify (not queued/persisted) when nothing is downloading.
     pub(in crate::ui) fn start_verify(&mut self, app_id: u32, name: String) {
+        if !self.require_online() {
+            return;
+        }
         if self.download_running() {
             self.status = "A download is already in progress.".into();
             self.status_error = true;
@@ -212,7 +234,9 @@ impl DrydockApp {
         self.download_error = None;
         if self.abandon_preparing_job() {
             self.download_cancel_remove = false;
-            self.remove_current_download();
+            if !self.remove_current_download() {
+                return;
+            }
             self.status = "Download cancelled.".into();
         } else {
             self.status = "Cancelling the download…".into();
@@ -275,29 +299,36 @@ impl DrydockApp {
 
     /// Removes the current (paused) download from the queue and starts the next one, if any. Partial
     /// files are left on disk. Only meaningful when the front download is paused (no thread running).
-    pub(in crate::ui) fn remove_current_download(&mut self) {
+    pub(in crate::ui) fn remove_current_download(&mut self) -> bool {
+        let previous = self.settings.download_queue.clone();
         let effect = download_queue::remove_front(&mut self.settings.download_queue);
-        self.apply_queue_effect(effect, "Switching download…");
+        self.apply_queue_effect(effect, "Switching download…", previous)
     }
 
     /// Removes a queued (not-current) download by App ID.
     pub(in crate::ui) fn remove_queued_download(&mut self, app_id: u32) {
+        let previous = self.settings.download_queue.clone();
         let effect = download_queue::remove_queued(&mut self.settings.download_queue, app_id);
-        self.apply_queue_effect(effect, "Switching download…");
+        self.apply_queue_effect(effect, "Switching download…", previous);
     }
 
     /// Makes a queued download the current one: moves it to the front and starts it. Whatever was
     /// downloading is stopped and stays in the queue right behind it (it resumes when it reaches the
     /// front again).
     pub(in crate::ui) fn activate_download(&mut self, app_id: u32) {
+        if !self.require_online() {
+            return;
+        }
+        let previous = self.settings.download_queue.clone();
         let running = self.download_running();
         let effect = download_queue::activate(&mut self.settings.download_queue, app_id, running);
-        self.apply_queue_effect(effect, "Switching download…");
+        self.apply_queue_effect(effect, "Switching download…", previous);
     }
 
     /// Sends the active download to the back of the queue and starts the next one. With nothing else
     /// queued, this just pauses it.
     pub(in crate::ui) fn demote_current_download(&mut self) {
+        let previous = self.settings.download_queue.clone();
         let running = self.download_running();
         let effect = download_queue::demote_front(&mut self.settings.download_queue, running);
         if effect == QueueEffect::Unchanged {
@@ -305,7 +336,7 @@ impl DrydockApp {
             self.pause_download();
             return;
         }
-        self.apply_queue_effect(effect, "Moving to the back of the queue…");
+        self.apply_queue_effect(effect, "Moving to the back of the queue…", previous);
     }
 
     /// After the queue was reordered: stop the running thread so the new front starts (a "switch",
@@ -363,6 +394,7 @@ impl DrydockApp {
             if let Some(tick) = job.progress.as_ref() {
                 let (network, disk) = (tick.network_bytes, tick.disk_bytes);
                 let now = Instant::now();
+                job.completion_rate.observe(now, tick);
                 match job.sample {
                     Some((then, previous_network, previous_disk))
                         if now.duration_since(then).as_secs_f64() >= 0.5 =>
@@ -466,9 +498,12 @@ impl DrydockApp {
                         if cancel_remove {
                             self.download_paused = false;
                             self.download_error = None;
-                            self.remove_current_download();
-                            self.status = "Download cancelled.".into();
-                            self.status_error = false;
+                            if self.remove_current_download() {
+                                self.status = "Download cancelled.".into();
+                                self.status_error = false;
+                            } else {
+                                self.download_paused = true;
+                            }
                         } else if switching {
                             // Cancelled only to switch to a reordered front — the game stays queued at
                             // its new position; start whatever is now at the front.
@@ -602,8 +637,14 @@ impl DrydockApp {
         let done = progress.as_ref().map_or(0, |p| p.done_bytes);
         let total = progress.as_ref().map_or(0, |p| p.total_bytes);
         let remaining = total.saturating_sub(done);
-        let eta = if running && !stopping && !is_verify {
-            format_eta(remaining, speed)
+        let eta = if running
+            && !stopping
+            && !is_verify
+            && progress
+                .as_ref()
+                .is_some_and(|tick| tick.stage == drydock_core::DownloadStage::Downloading)
+        {
+            format_eta(remaining, active.map_or(0.0, |job| job.completion_rate.bps))
         } else {
             None
         };
@@ -884,7 +925,7 @@ impl DrydockApp {
         if demote_clicked {
             self.demote_current_download();
         }
-        if resume_clicked {
+        if resume_clicked && self.require_online() {
             self.start_front_download();
         }
         if remove_clicked {
@@ -894,13 +935,14 @@ impl DrydockApp {
             self.activate_download(app_id);
         }
         if let Some((app_id, delta)) = move_queued_item {
+            let previous = self.settings.download_queue.clone();
             let effect = drydock_core::download_queue::move_queued(
                 &mut self.settings.download_queue,
                 app_id,
                 delta,
                 upcoming_skip,
             );
-            self.apply_queue_effect(effect, "Updated download queue order");
+            self.apply_queue_effect(effect, "Updated download queue order", previous);
         }
         if cancel_clicked {
             if let Some(job) = &self.download_job {

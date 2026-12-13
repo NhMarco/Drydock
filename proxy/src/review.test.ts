@@ -264,8 +264,15 @@ test("FileCache ttl=0 cleans one-shot temp files and sweep drops orphans and exc
       }),
     );
     assert.equal(Buffer.concat(sink).toString("utf8"), "payload");
-    await new Promise((resolve) => setTimeout(resolve, 25));
-    assert.deepEqual(await readdir(join(dir, "filecache")), []);
+    // Stream completion precedes the asynchronous unlink. Wait for the observable cleanup,
+    // allowing a busy filesystem time to finish, rather than relying on a fixed 25 ms delay.
+    const cleanupDeadline = performance.now() + 5_000;
+    let remaining = await readdir(join(dir, "filecache"));
+    while (remaining.length > 0 && performance.now() < cleanupDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      remaining = await readdir(join(dir, "filecache"));
+    }
+    assert.deepEqual(remaining, [], "one-shot files are removed after the stream closes");
 
     // Orphan data file + budget eviction
     const cache = new FileCache(dir, 60_000, log, 10);

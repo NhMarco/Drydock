@@ -16,6 +16,7 @@ pub(crate) mod file_transaction;
 pub mod fixes;
 pub mod game_exe;
 pub mod game_folder;
+pub mod game_launch;
 pub mod harden;
 pub mod hubcap;
 pub mod language;

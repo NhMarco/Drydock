@@ -7,6 +7,11 @@ impl DrydockApp {
         self.store_details = None;
         self.store_loading = true;
         self.screenshot_index = 0;
+        if self.offline_mode {
+            self.store_loading = false;
+            self.store_receiver = None;
+            return;
+        }
 
         let cache_directory = self.paths.cache_dir().join("store-details");
         self.store_receiver = Some(self.spawn_with_repaint(move || {
@@ -60,6 +65,9 @@ impl DrydockApp {
     /// Kicks off the live storefront fetch (Steam's `featuredcategories`) unless one is already in
     /// flight or a fresh result is in hand. Called when the Store page first needs it.
     pub(in crate::ui) fn start_featured(&mut self) {
+        if self.offline_mode {
+            return;
+        }
         if !can_start_featured(
             self.featured_receiver.is_some(),
             self.featured.is_some(),

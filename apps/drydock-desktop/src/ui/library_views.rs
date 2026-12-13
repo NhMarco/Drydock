@@ -84,6 +84,8 @@ pub(in crate::ui) enum LibraryAction {
     DownloadCracked(u32),
     /// Delete a Drydock-downloaded game's install folder (confirmed first).
     UninstallDrydock(u32),
+    /// Forget the local registration without deleting any game files.
+    ForgetDrydock(u32),
 }
 
 /// The Library row's split button: the main action plus its dropdown entries, per row kind.
@@ -201,6 +203,11 @@ pub(in crate::ui) fn library_menu(
                 ),
             ];
             let tail = remove_lua.into_iter().chain([
+                (
+                    "REMOVE FROM LIBRARY (KEEP FILES)",
+                    "Remove the local entry and launch shortcut; keep the game folder",
+                    LibraryAction::ForgetDrydock(app_id),
+                ),
                 (
                     "UNINSTALL",
                     "Delete the downloaded game folder",

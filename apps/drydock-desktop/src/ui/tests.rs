@@ -186,6 +186,7 @@ fn every_library_row_keeps_its_actions_reachable() {
                 CrackDrydock(7),
                 SetExe(7),
                 RemoveLua(7),
+                ForgetDrydock(7),
                 UninstallDrydock(7),
                 Details(7),
             ],
@@ -200,6 +201,7 @@ fn every_library_row_keeps_its_actions_reachable() {
                 VerifyDrydock(7),
                 CrackDrydock(7),
                 SetExe(7),
+                ForgetDrydock(7),
                 UninstallDrydock(7),
                 Details(7),
             ],
@@ -215,6 +217,7 @@ fn every_library_row_keeps_its_actions_reachable() {
                 VerifyDrydock(7),
                 CrackDrydock(7),
                 SetExe(7),
+                ForgetDrydock(7),
                 UninstallDrydock(7),
                 Details(7),
             ],
@@ -232,6 +235,7 @@ fn every_library_row_keeps_its_actions_reachable() {
                 CrackDrydock(7),
                 SetExe(7),
                 RemoveLua(7),
+                ForgetDrydock(7),
                 UninstallDrydock(7),
                 Details(7),
             ],
@@ -375,6 +379,7 @@ fn both_store_views_open_the_same_game_details() {
         install_fonts(&context);
         // No resolver workers or network are needed to test the real rendered click targets.
         let headers = HeaderResolver {
+            online: Arc::new(AtomicBool::new(true)),
             slots: Arc::new(Mutex::new(HashMap::from([(
                 730,
                 HeaderSlot::Failed(Instant::now()),
@@ -632,6 +637,7 @@ fn idle_ui_schedules_no_periodic_repaint_when_nothing_runs() {
 #[test]
 fn header_resolver_retries_failed_slot_only_after_ttl() {
     let headers = HeaderResolver {
+        online: Arc::new(AtomicBool::new(true)),
         slots: Arc::new(Mutex::new(HashMap::from([(
             730,
             HeaderSlot::Failed(Instant::now() - HEADER_RETRY_TTL - Duration::from_secs(1)),
@@ -647,6 +653,7 @@ fn header_resolver_retries_failed_slot_only_after_ttl() {
     drop(slots);
 
     let headers_fresh = HeaderResolver {
+        online: Arc::new(AtomicBool::new(true)),
         slots: Arc::new(Mutex::new(HashMap::from([(
             731,
             HeaderSlot::Failed(Instant::now()),
@@ -659,6 +666,262 @@ fn header_resolver_retries_failed_slot_only_after_ttl() {
     headers_fresh.request(731);
     let fresh_slots = headers_fresh.slots.lock().unwrap();
     assert!(matches!(fresh_slots.get(&731), Some(HeaderSlot::Failed(_))));
+}
+
+#[test]
+fn library_refresh_preserves_non_steam_activation_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = DrydockApp::from_paths(
+        egui::Context::default(),
+        PortablePaths::at(dir.path()),
+        None,
+        false,
+    );
+    app.steam.root = None;
+    app.selected_app = Some(42);
+    app.activation_path = "custom/game".into();
+    app.activation_request_code = "REQUEST".into();
+    app.response_code = std::array::from_fn(|_| "A".into());
+    let (tx, rx) = mpsc::channel();
+    tx.send(DynamicStateSnapshot {
+        cloud_dll_status: None,
+        cloud_provider: None,
+        plugin_luas: Default::default(),
+        manifests: Some(vec![]),
+        steam_running: false,
+    })
+    .unwrap();
+    app.dynamic_refresh_receiver = Some(rx);
+    app.poll_dynamic_refresh();
+    assert_eq!(app.selected_app, Some(42));
+    assert_eq!(app.activation_path, "custom/game");
+    assert_eq!(app.activation_request_code, "REQUEST");
+    assert_eq!(app.response_code.concat(), "AAAAAAAA");
+}
+
+#[test]
+fn cloud_signin_copy_and_cancel_controls_work_with_pointer_input() {
+    fn label_center(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                Some(text.pos + text.galley.size() * 0.5)
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| label_center(shape, label)),
+            _ => None,
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    install_style(&ctx);
+    let mut app = DrydockApp::from_paths(ctx.clone(), PortablePaths::at(dir.path()), None, false);
+    app.steam.root = None;
+    app.cloud.provider = CloudProvider::GoogleDrive;
+    let (_sender, receiver) = mpsc::channel();
+    app.cloud_oauth_receiver = Some(receiver);
+    let url = "https://example.test/authorize";
+    *app.cloud_oauth_link.lock().unwrap() = Some(LoginLink {
+        url: url.into(),
+        browser_error: Some("No browser configured".into()),
+        copied: false,
+    });
+    let input = || egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            Vec2::new(1200.0, 1600.0),
+        )),
+        ..Default::default()
+    };
+    for label in ["COPY LINK", "CANCEL SIGN-IN"] {
+        let output = ctx.run_ui(input(), |ui| app.cloud_page(ui));
+        let position = output
+            .shapes
+            .iter()
+            .find_map(|shape| label_center(&shape.shape, label))
+            .expect("visible sign-in control");
+        output.drop_without_applying_deltas();
+        for pressed in [true, false] {
+            let mut input = input();
+            input.events = vec![
+                egui::Event::PointerMoved(position),
+                egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ];
+            let output = ctx.run_ui(input, |ui| app.cloud_page(ui));
+            if label == "COPY LINK" && !pressed {
+                assert!(
+                    output
+                        .platform_output
+                        .commands
+                        .iter()
+                        .any(|command| matches!(command, egui::OutputCommand::CopyText(text) if text == url))
+                );
+            }
+            output.drop_without_applying_deltas();
+        }
+    }
+    assert!(app.cloud_oauth_cancel.load(Ordering::Relaxed));
+    assert!(app.cloud_oauth_link.lock().unwrap().is_none());
+}
+
+#[test]
+fn cancelled_cloud_signin_clears_link_and_does_not_report_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = DrydockApp::from_paths(
+        egui::Context::default(),
+        PortablePaths::at(dir.path()),
+        None,
+        false,
+    );
+    let (tx, rx) = mpsc::channel();
+    app.cloud_oauth_receiver = Some(rx);
+    *app.cloud_oauth_link.lock().unwrap() = Some(LoginLink {
+        url: "https://example.test/authorize".into(),
+        browser_error: Some("No browser".into()),
+        copied: false,
+    });
+    app.cancel_cloud_oauth();
+    tx.send(Err("cancelled".into())).unwrap();
+    app.poll_cloud_oauth();
+    assert!(app.cloud_oauth_cancel.load(Ordering::Relaxed));
+    assert!(app.cloud_oauth_link.lock().unwrap().is_none());
+    assert!(app.cloud_oauth_receiver.is_none());
+    assert!(!app.status_error);
+    assert!(app.status.contains("cancelled"));
+}
+
+#[test]
+fn removing_a_registration_keeps_files_and_rolls_back_if_saving_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Game.exe");
+    fs::write(&file, b"game and saves stay here").unwrap();
+    let mut app = DrydockApp::from_paths(
+        egui::Context::default(),
+        PortablePaths::at(dir.path()),
+        None,
+        false,
+    );
+    app.settings.installed_games.insert(
+        42,
+        drydock_core::InstalledGame {
+            name: "Imported".into(),
+            install_dir: dir.path().display().to_string(),
+            ..Default::default()
+        },
+    );
+    app.settings.launch_paths.insert(42, file.display().to_string());
+    app.settings.picked_executables.insert(42, "Game.exe".into());
+    app.settings_read_only = true;
+    app.forget_registered_game(42);
+    assert!(app.status_error);
+    assert!(app.settings.installed_games.contains_key(&42));
+    assert!(app.settings.launch_paths.contains_key(&42));
+    app.settings_read_only = false;
+    app.forget_registered_game(42);
+    assert!(!app.status_error);
+    assert!(!app.settings.installed_games.contains_key(&42));
+    assert!(!app.settings.launch_paths.contains_key(&42));
+    assert!(!app.settings.picked_executables.contains_key(&42));
+    assert_eq!(fs::read(&file).unwrap(), b"game and saves stay here");
+    let saved = Settings::load(&app.paths.settings_file()).unwrap();
+    assert!(!saved.installed_games.contains_key(&42));
+}
+
+#[test]
+fn offline_actions_do_not_start_network_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = DrydockApp::from_paths(
+        egui::Context::default(),
+        PortablePaths::at(dir.path()),
+        None,
+        false,
+    );
+    app.open_app_offline();
+    app.steam.root = Some(dir.path().to_owned());
+    app.refresh_service_status();
+    app.start_catalog_refresh(true);
+    app.start_featured();
+    app.open_details(42);
+    app.start_verify(42, "Game".into());
+    app.enqueue_download(42, "Game".into(), false, None);
+    app.header_resolver.request(42);
+    assert!(app.service_receiver.is_none());
+    assert!(app.catalog_receiver.is_none());
+    assert!(app.featured_receiver.is_none());
+    assert!(app.store_receiver.is_none());
+    assert!(!app.store_loading);
+    assert!(app.download_job.is_none());
+    assert!(app.settings.download_queue.is_empty());
+    assert!(app.header_resolver.slots.lock().unwrap().is_empty());
+    assert!(app.status.contains("RECONNECT"));
+}
+
+#[test]
+fn failed_queue_save_keeps_order_and_does_not_start_or_report_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = DrydockApp::from_paths(
+        egui::Context::default(),
+        PortablePaths::at(dir.path()),
+        None,
+        false,
+    );
+    app.settings_read_only = true;
+    app.enqueue_download(42, "Game".into(), false, None);
+    assert!(app.settings.download_queue.is_empty());
+    assert!(app.download_job.is_none());
+    assert!(app.status_error);
+    app.download_paused = true;
+    app.enqueue_download(43, "Queued game".into(), false, None);
+    assert!(app.settings.download_queue.is_empty());
+    assert!(app.status_error);
+    assert!(!app.status.starts_with("Queued"));
+    let queue = vec![
+        QueuedDownload {
+            app_id: 1,
+            ..Default::default()
+        },
+        QueuedDownload {
+            app_id: 2,
+            ..Default::default()
+        },
+    ];
+    app.settings.download_queue = queue.clone();
+    app.activate_download(2);
+    assert_eq!(app.settings.download_queue, queue);
+    assert!(app.download_paused);
+    assert!(app.download_job.is_none());
+    assert!(!app.remove_current_download());
+    assert_eq!(app.settings.download_queue, queue);
+}
+
+#[test]
+fn optional_discord_login_does_not_gate_app_or_sign_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = DrydockApp::from_paths(
+        egui::Context::default(),
+        PortablePaths::at(dir.path()),
+        None,
+        false,
+    );
+    app.login_gate = LoginGate::Checking;
+    app.online_work_started = true; // Avoid unrelated startup work in this state-transition test.
+    let (tx, rx) = mpsc::channel();
+    tx.send(Ok(Some(drydock_core::proxy::LoginStatus {
+        available: true,
+        required: false,
+        user: None,
+    })))
+    .unwrap();
+    app.login_status_receiver = Some(rx);
+    app.poll_login_status();
+    assert_eq!(app.login_gate, LoginGate::Open);
+    assert!(app.login_offer.as_ref().unwrap().available);
+    app.sign_out();
+    assert_eq!(app.login_gate, LoginGate::Open);
 }
 
 #[test]

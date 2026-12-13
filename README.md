@@ -74,7 +74,11 @@ page walks through activation and fixes. These features depend on the game's ava
 the emulator tools use Windows binaries.
 
 On Linux, **Add to Steam** is not available: Steam on Linux does not load the Steam Service, so
-download games in Drydock instead.
+download games in Drydock instead. Local Windows games launch through Wine, which must be installed
+separately. **Settings → Windows games on Linux** lets you select a Wine executable; leaving it blank
+uses `wine` from PATH. Each game keeps a separate environment under `wine-prefixes/<App ID>`
+in Drydock's data directory. Compatibility depends on the game and your Wine installation; ARM64
+systems also need a Wine setup capable of running the game's CPU architecture.
 
 ## What you can do
 

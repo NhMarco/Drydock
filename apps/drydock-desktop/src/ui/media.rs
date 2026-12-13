@@ -192,12 +192,14 @@ pub(in crate::ui) const HEADER_RESOLVER_QUEUE_LIMIT: usize = 48;
 /// parallel, and never blocks the render thread, which only reads the cached result.
 #[derive(Clone)]
 pub(in crate::ui) struct HeaderResolver {
+    pub(in crate::ui) online: Arc<AtomicBool>,
     pub(in crate::ui) slots: Arc<Mutex<HashMap<u32, HeaderSlot>>>,
     pub(in crate::ui) queue: Arc<(Mutex<std::collections::VecDeque<u32>>, std::sync::Condvar)>,
 }
 
 impl HeaderResolver {
     pub(in crate::ui) fn new(cache_directory: PathBuf, ctx: egui::Context) -> Self {
+        let online = Arc::new(AtomicBool::new(true));
         let slots: Arc<Mutex<HashMap<u32, HeaderSlot>>> = Arc::new(Mutex::new(HashMap::new()));
         let queue: Arc<(Mutex<std::collections::VecDeque<u32>>, std::sync::Condvar)> = Arc::new((
             Mutex::new(std::collections::VecDeque::new()),
@@ -206,6 +208,7 @@ impl HeaderResolver {
         for _ in 0..HEADER_RESOLVER_WORKERS {
             let worker_slots = Arc::clone(&slots);
             let worker_queue = Arc::clone(&queue);
+            let worker_online = Arc::clone(&online);
             let cache_directory = cache_directory.clone();
             let ctx = ctx.clone();
             std::thread::spawn(move || {
@@ -224,6 +227,12 @@ impl HeaderResolver {
                         }
                         queue.pop_front().expect("queue non-empty after wait")
                     };
+                    if !worker_online.load(Ordering::Relaxed) {
+                        if let Ok(mut map) = worker_slots.lock() {
+                            map.remove(&app_id);
+                        }
+                        continue;
+                    }
                     // The network call happens outside every lock, so the workers actually overlap
                     // (bounded only by the store's shared request limiter).
                     let slot = match client.header_image(app_id) {
@@ -238,7 +247,7 @@ impl HeaderResolver {
                 }
             });
         }
-        Self { slots, queue }
+        Self { slots, queue, online }
     }
 
     /// The resolved header URL if one is already known — never triggers a request. Returns `None`
@@ -261,6 +270,9 @@ impl HeaderResolver {
     /// visible). Scrolling therefore keeps the work focused on what the user is actually looking at
     /// instead of working through a long backlog of rows that have scrolled away.
     pub(in crate::ui) fn request(&self, app_id: u32) {
+        if !self.online.load(Ordering::Relaxed) {
+            return;
+        }
         let Ok(mut map) = self.slots.lock() else {
             return;
         };

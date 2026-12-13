@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::file_transaction::FileTransaction;
 use crate::version::user_agent;
 
 /// Wire constants. These are shared with the activation bot and are **not** branding: renaming one
@@ -442,13 +443,11 @@ fn install_activation_archive(
     let full_root = std::path::absolute(target_root)?;
     let staging_root = staging_parent.join(random_staging_name());
     let extracted_root = staging_root.join("files");
-    let backup_root = staging_root.join("backup");
 
     let result = stage_and_apply(
         payload,
         &full_root,
         &extracted_root,
-        &backup_root,
         app_id,
         machine_id,
         expires_utc,
@@ -464,7 +463,6 @@ fn stage_and_apply(
     payload: &[u8],
     full_root: &Path,
     extracted_root: &Path,
-    backup_root: &Path,
     app_id: u32,
     machine_id: &str,
     expires_utc: &str,
@@ -514,31 +512,32 @@ fn stage_and_apply(
         return Err(ActivationError::TokenHasNoFiles);
     }
 
-    // Apply with rollback. `changed` records every touched target and its backup (if any).
-    let mut changed: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
-    let applied = apply_staged_files(full_root, backup_root, &files, &mut changed)
-        .and_then(|()| write_activation_marker(full_root, app_id, machine_id, expires_utc, files.len()));
+    // Keep recovery copies outside staging: a failed rollback must survive staging cleanup.
+    let mut transaction = FileTransaction::backed_up_in_root(full_root)?;
+    let applied = apply_staged_files(full_root, &files, &mut transaction).and_then(|()| {
+        write_activation_marker(
+            full_root,
+            app_id,
+            machine_id,
+            expires_utc,
+            files.len(),
+            &mut transaction,
+        )
+    });
     if let Err(error) = applied {
-        for (target, backup) in changed.iter().rev() {
-            match backup {
-                Some(backup) => {
-                    let _ = fs::copy(backup, target);
-                }
-                None => {
-                    let _ = fs::remove_file(target);
-                }
-            }
+        if let Err(recovery) = transaction.rollback() {
+            return Err(std::io::Error::other(format!("{error}; {recovery}")).into());
         }
         return Err(error);
     }
+    transaction.commit();
     Ok(files.len())
 }
 
 fn apply_staged_files(
     full_root: &Path,
-    backup_root: &Path,
     files: &[(PathBuf, PathBuf)],
-    changed: &mut Vec<(PathBuf, Option<PathBuf>)>,
+    transaction: &mut FileTransaction,
 ) -> Result<(), ActivationError> {
     // Back up and remove any pre-existing proxy DLLs so the token's own copies win cleanly.
     for name in ["version.dll", "winmm.dll"] {
@@ -546,32 +545,11 @@ fn apply_staged_files(
         if !target.is_file() {
             continue;
         }
-        let backup = backup_root.join("preexisting-proxy").join(name);
-        if let Some(parent) = backup.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(&target, &backup)?;
-        changed.push((target.clone(), Some(backup)));
-        fs::remove_file(&target)?;
+        transaction.remove(&target)?;
     }
 
     for (staged, target) in files {
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let backup = if target.is_file() {
-            let relative = target.strip_prefix(full_root).unwrap_or(target);
-            let backup = backup_root.join(relative);
-            if let Some(parent) = backup.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(target, &backup)?;
-            Some(backup)
-        } else {
-            None
-        };
-        changed.push((target.clone(), backup));
-        fs::copy(staged, target)?;
+        transaction.replace(staged, target)?;
     }
     Ok(())
 }
@@ -632,9 +610,9 @@ fn write_activation_marker(
     machine_id: &str,
     expires_utc: &str,
     installed_files: usize,
+    transaction: &mut FileTransaction,
 ) -> Result<(), ActivationError> {
     let directory = root.join(MARKER_DIRECTORY);
-    fs::create_dir_all(&directory)?;
     let marker = ActivationMarker {
         version: 1,
         app_id,
@@ -644,9 +622,10 @@ fn write_activation_marker(
         installed_files,
     };
     let path = directory.join("activation.json");
-    let temporary = path.with_extension(format!("json.{}.new", std::process::id()));
-    fs::write(&temporary, serde_json::to_vec_pretty(&marker)?)?;
-    fs::rename(&temporary, &path)?;
+    let mut temporary = tempfile::NamedTempFile::new()?;
+    temporary.write_all(&serde_json::to_vec_pretty(&marker)?)?;
+    temporary.flush()?;
+    transaction.replace(temporary.path(), &path)?;
     Ok(())
 }
 
@@ -1195,6 +1174,34 @@ mod tests {
         let marker = fs::read_to_string(game.path().join(".Drydock/activation.json")).expect("marker");
         assert!(marker.contains("\"app_id\": 42"));
         assert!(marker.contains("\"installed_files\": 2"));
+    }
+
+    #[test]
+    fn archive_install_restores_originals_when_marker_cannot_be_written() {
+        let game = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        fs::write(game.path().join("version.dll"), b"original proxy").unwrap();
+        fs::write(game.path().join("data.bin"), b"original data").unwrap();
+        fs::create_dir_all(game.path().join(".Drydock/activation.json")).unwrap();
+        let payload = zip_with(&[("data.bin", b"new data"), ("new/file.bin", b"new file")]);
+        assert!(
+            install_activation_archive(
+                &payload,
+                game.path(),
+                staging.path(),
+                42,
+                "M",
+                "2099-01-01T00:00:00Z"
+            )
+            .is_err()
+        );
+        assert_eq!(
+            fs::read(game.path().join("version.dll")).unwrap(),
+            b"original proxy"
+        );
+        assert_eq!(fs::read(game.path().join("data.bin")).unwrap(), b"original data");
+        assert!(!game.path().join("new").exists());
+        assert!(game.path().join(".Drydock/activation.json").is_dir());
     }
 
     #[test]
