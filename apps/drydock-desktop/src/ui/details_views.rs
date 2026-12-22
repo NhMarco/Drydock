@@ -18,6 +18,17 @@ pub(in crate::ui) struct DepotButtons {
     pub(in crate::ui) cracked_installed: bool,
 }
 
+pub(in crate::ui) fn install_target_label(ui: &mut egui::Ui, path: &Path) {
+    ui.add(
+        egui::Label::new(
+            RichText::new(format!("Game folder: {}", path.display()))
+                .size(11.5)
+                .color(MUTED),
+        )
+        .wrap(),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::ui) fn details_body(
     ui: &mut egui::Ui,
@@ -28,6 +39,7 @@ pub(in crate::ui) fn details_body(
     activation_required: bool,
     panels: DetailsPanels,
     depot: DepotButtons,
+    target: Option<&Path>,
 ) -> (DetailsAction, usize) {
     let gap = 20.0;
     let mut action = DetailsAction::None;
@@ -59,7 +71,8 @@ pub(in crate::ui) fn details_body(
             });
             ui.allocate_ui_with_layout(Vec2::new(right_w, 10.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(right_w);
-                action = details_store_sidebar(ui, details, state, activation_required, panels, depot);
+                action =
+                    details_store_sidebar(ui, details, state, activation_required, panels, depot, target);
                 ui.add_space(24.0);
                 details_features(ui, details, activation_required);
                 ui.add_space(24.0);
@@ -69,7 +82,7 @@ pub(in crate::ui) fn details_body(
     } else {
         new_shot = details_media(ui, details, shot_index);
         ui.add_space(16.0);
-        action = details_store_sidebar(ui, details, state, activation_required, panels, depot);
+        action = details_store_sidebar(ui, details, state, activation_required, panels, depot, target);
         ui.add_space(24.0);
         details_about(ui, details);
         ui.add_space(24.0);
@@ -110,6 +123,7 @@ pub(in crate::ui) fn details_store_sidebar(
     activation_required: bool,
     panels: DetailsPanels,
     depot: DepotButtons,
+    target: Option<&Path>,
 ) -> DetailsAction {
     let mut action = DetailsAction::None;
     panel(ui, |ui| {
@@ -166,6 +180,9 @@ pub(in crate::ui) fn details_store_sidebar(
         // action, the cracked build and a verify hang off its dropdown.
         if depot.downloadable {
             ui.add_space(8.0);
+            if let Some(path) = target {
+                install_target_label(ui, path);
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                 let (main, extras) = depot_download_menu(depot);

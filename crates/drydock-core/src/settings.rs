@@ -26,12 +26,15 @@ pub struct InstalledGame {
 
 /// One depot download waiting in (or currently at the front of) the download queue. Persisted so an
 /// unfinished download resumes automatically after Drydock is closed and reopened; the depot engine
-/// resumes from the on-disk chunks, so only the App ID, the name and which build need saving.
+/// resumes from the on-disk chunks. Repairs also remember which installation the user chose.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct QueuedDownload {
     pub app_id: u32,
     pub name: String,
+    /// None for a new download or a queue saved before targets were recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_dir: Option<std::path::PathBuf>,
     /// The cracked build a fix is made for, instead of the latest one.
     pub cracked: bool,
     /// The provider the user picked (`DepotSource::key`), so a resumed download keeps to it; empty for

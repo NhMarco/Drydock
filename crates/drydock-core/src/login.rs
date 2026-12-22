@@ -56,6 +56,8 @@ impl Session {
 static CURRENT: RwLock<Option<Session>> = RwLock::new(None);
 /// Set when the proxy answered that a login is required, for the interface to pick up.
 static LOGIN_REQUIRED: AtomicBool = AtomicBool::new(false);
+/// Set when the proxy answered that the signed-in account is blocked, for the interface to pick up.
+static BANNED: AtomicBool = AtomicBool::new(false);
 
 fn set_current(session: Option<Session>) {
     *CURRENT.write().unwrap_or_else(std::sync::PoisonError::into_inner) = session;
@@ -65,6 +67,7 @@ fn set_current(session: Option<Session>) {
 fn set_session(session: &Session) {
     set_current(Some(session.clone()));
     LOGIN_REQUIRED.store(false, Ordering::Relaxed);
+    BANNED.store(false, Ordering::Relaxed);
 }
 
 /// Where the session is kept, in the per-user data directory `settings_dir`.
@@ -89,8 +92,8 @@ fn seal(session: &Session) -> Option<Vec<u8>> {
 
 fn unseal(bytes: &[u8]) -> Option<Session> {
     #[cfg(windows)]
-    let bytes = crate::cloud::dpapi_unprotect(bytes)?;
-    serde_json::from_slice(&bytes).ok()
+    let bytes = &crate::cloud::dpapi_unprotect(bytes)?;
+    serde_json::from_slice(bytes).ok()
 }
 
 /// Loads the saved session and makes it the current one. An expired, unreadable, or foreign one
@@ -151,6 +154,16 @@ pub(crate) fn note_login_required() {
 /// the login. Reading it clears it.
 pub fn take_login_required() -> bool {
     LOGIN_REQUIRED.swap(false, Ordering::Relaxed)
+}
+
+pub(crate) fn note_banned() {
+    BANNED.store(true, Ordering::Relaxed);
+}
+
+/// Whether the proxy has refused the signed-in account as blocked since this was last asked.
+/// Reading it clears it.
+pub fn take_banned() -> bool {
+    BANNED.swap(false, Ordering::Relaxed)
 }
 
 #[derive(Debug, Error)]

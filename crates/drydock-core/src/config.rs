@@ -97,6 +97,13 @@ pub fn proxy_base_url() -> Option<String> {
         .filter(|value| is_valid_proxy_base_url(value))
 }
 
+/// Why the configured proxy address is not used, or `None` when it is fine or none is configured.
+#[must_use]
+pub fn proxy_base_url_problem() -> Option<&'static str> {
+    let value = proxy_base_url_with_source().0?;
+    check_proxy_base_url(&normalize_base(&value)).err()
+}
+
 #[must_use]
 pub fn proxy_base_url_with_source() -> (Option<String>, Source) {
     resolve(
@@ -192,27 +199,27 @@ pub fn is_valid_repository(value: &str) -> bool {
 /// to loopback addresses for local development.
 #[must_use]
 pub fn is_valid_proxy_base_url(value: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(value) else {
-        return false;
-    };
-    if !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || !matches!(url.path(), "" | "/")
-    {
-        return false;
+    check_proxy_base_url(value).is_ok()
+}
+
+/// [`is_valid_proxy_base_url`] with the reason. It never repeats the address, which may carry a password.
+fn check_proxy_base_url(value: &str) -> Result<(), &'static str> {
+    let url = reqwest::Url::parse(value).map_err(|_| "it is not a valid URL")?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("it must not contain a user name or password");
     }
-    let Some(host) = url.host_str() else {
-        return false;
-    };
+    if url.query().is_some() || url.fragment().is_some() || !matches!(url.path(), "" | "/") {
+        return Err("it must be only the server, without a path");
+    }
+    let host = url.host_str().unwrap_or_default();
     if host.is_empty() {
-        return false;
+        return Err("it has no host name");
     }
     match url.scheme() {
-        "https" => true,
-        "http" => matches!(host, "localhost" | "127.0.0.1" | "[::1]"),
-        _ => false,
+        "https" => Ok(()),
+        "http" if matches!(host, "localhost" | "127.0.0.1" | "[::1]") => Ok(()),
+        "http" => Err("http:// only works for this computer, use https://"),
+        _ => Err("it must start with https://"),
     }
 }
 
@@ -241,7 +248,11 @@ pub fn describe() -> Vec<ConfigEntry> {
         ConfigEntry {
             name: "Proxy base URL",
             env_var: "DRYDOCK_PROXY_BASE_URL",
-            value: proxy.map_or_else(|| "(none)".to_owned(), |value| normalize_base(&value)),
+            value: match (proxy, proxy_base_url_problem()) {
+                (None, _) => "(none)".to_owned(),
+                (Some(value), None) => normalize_base(&value),
+                (Some(_), Some(problem)) => format!("(not used: {problem})"),
+            },
             source: proxy_source,
         },
         ConfigEntry {
@@ -397,6 +408,13 @@ mod tests {
             "https://proxy.example"
         );
         assert_eq!(normalize_base("https://proxy.example"), "https://proxy.example");
+    }
+
+    #[test]
+    fn an_unusable_proxy_address_says_why() {
+        assert_eq!(check_proxy_base_url("https://proxy.example"), Ok(()));
+        assert!(check_proxy_base_url("http://192.168.1.10:8080").is_err_and(|why| why.contains("https://")));
+        assert!(check_proxy_base_url("https://proxy.example/sub").is_err_and(|why| why.contains("path")));
     }
 
     #[test]

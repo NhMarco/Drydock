@@ -206,12 +206,35 @@ impl SteamStoreClient {
         })
     }
 
+    /// Read a compatible local entry without constructing an HTTP client or fetching anything.
+    pub fn cached_details(cache_directory: &Path, app_id: u32) -> Option<SteamStoreDetails> {
+        let mut details = read_cache(&cache_directory.join(format!("{app_id}.json"))).ok()?;
+        if app_id == 0 || details.app_id != app_id || details.cache_format_version != CACHE_FORMAT_VERSION {
+            return None;
+        }
+        details.stale_cache = true;
+        Some(details)
+    }
+
+    /// Some titles only have art at a resolved, hashed URL. Even an old mapping can
+    /// still point at an image saved on disk when the store is unavailable.
+    pub fn cached_header(cache_directory: &Path, app_id: u32) -> Option<String> {
+        let path = cache_directory
+            .join(HEADER_CACHE_DIRECTORY)
+            .join(format!("{app_id}.txt"));
+        let cached = fs::read_to_string(path).ok()?;
+        let url = cached.trim();
+        url.starts_with("https://").then(|| url.to_owned())
+    }
+
     pub fn details(&self, app_id: u32) -> Result<SteamStoreDetails, SteamStoreError> {
         if app_id == 0 {
             return Err(SteamStoreError::InvalidAppId);
         }
         let cache_path = self.cache_directory.join(format!("{app_id}.json"));
-        let cached = read_cache(&cache_path).ok();
+        let cached = read_cache(&cache_path)
+            .ok()
+            .filter(|details| details.app_id == app_id);
         if cache_is_fresh(&cache_path)
             && let Some(cached) = cached.as_ref()
             && cached.cache_format_version == CACHE_FORMAT_VERSION
@@ -1035,6 +1058,30 @@ pub enum SteamStoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_details_only_read_matching_compatible_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("42.json");
+        let mut details = SteamStoreDetails {
+            app_id: 42,
+            name: "Cached".into(),
+            cache_format_version: CACHE_FORMAT_VERSION,
+            ..Default::default()
+        };
+        assert!(SteamStoreClient::cached_details(dir.path(), 42).is_none());
+        write_cache(&path, &details).unwrap();
+        let loaded = SteamStoreClient::cached_details(dir.path(), 42).unwrap();
+        assert_eq!(loaded.name, "Cached");
+        assert!(loaded.stale_cache);
+        details.app_id = 43;
+        write_cache(&path, &details).unwrap();
+        assert!(SteamStoreClient::cached_details(dir.path(), 42).is_none());
+        details.app_id = 42;
+        details.cache_format_version = 0;
+        write_cache(&path, &details).unwrap();
+        assert!(SteamStoreClient::cached_details(dir.path(), 42).is_none());
+    }
 
     #[test]
     fn parses_store_details_and_cleans_html() {

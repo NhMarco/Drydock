@@ -31,9 +31,8 @@ pub(in crate::ui) use drydock_core::{
     is_valid_steam_directory, launch_executables, load_cached_denuvo_appids, load_catalog_apps,
     load_dll_files, load_manifests, missing_depot_manifests, open_directory, open_link, open_steam_uri,
     overlay_sound_bytes, read_denuvo_appids, read_language_options, read_own_unlock, release_update_blocks,
-    remove_app_files, remove_paths, resolve_game_root, restart_steam, run_and_capture_token_request,
-    save_catalog_apps, save_denuvo_appids, scan_crack_files, service_status, start_steam, stop_steam,
-    toolchain_dlls, uninstall_service,
+    remove_app_files, remove_paths, resolve_game_root, restart_steam, save_catalog_apps, save_denuvo_appids,
+    scan_crack_files, service_status, start_steam, stop_steam, toolchain_dlls, uninstall_service,
 };
 pub(in crate::ui) use drydock_core::{
     ExeReason, GameExe, HubcapClient, HubcapUsage, STEAM_SERVICE_SUPPORTED, exes_under, find_game_exe,
@@ -518,8 +517,8 @@ pub struct DrydockApp {
     pub(in crate::ui) background_action: Option<Receiver<Result<String, String>>>,
     /// The game whose fix the running background action applies, to record it once it succeeded.
     pub(in crate::ui) fix_apply_app: Option<u32>,
-    /// A cracked download that finished and waits for its fix (applied once nothing else runs).
-    pub(in crate::ui) pending_fix_apply: Option<u32>,
+    /// Finished downloads waiting for their fixes, bound to the exact copy just installed.
+    pub(in crate::ui) pending_fixes: std::collections::VecDeque<(u32, PathBuf)>,
     pub(in crate::ui) busy_label: Option<String>,
     pub(in crate::ui) details_app_id: Option<u32>,
     pub(in crate::ui) store_details: Option<SteamStoreDetails>,
@@ -617,6 +616,8 @@ pub struct DrydockApp {
     pub(in crate::ui) cloud_provider: Option<CloudProvider>,
     pub(in crate::ui) service_status: Option<SteamServiceStatus>,
     pub(in crate::ui) service_receiver: Option<Receiver<Result<ServiceOutcome, String>>>,
+    /// The running service action put up `busy_label` itself, so it is the one to take it down.
+    pub(in crate::ui) service_owns_busy_label: bool,
     // Native depot download: the active download/verify job (background thread → progress channel),
     // shown in the bottom Downloads bar. The pending queue lives in `settings.download_queue` (front
     // = current), so it persists across launches and auto-resumes.
@@ -632,7 +633,11 @@ pub struct DrydockApp {
     /// (activate a queued download, or send the active one back into the queue) — not a pause.
     pub(in crate::ui) download_switch_pending: bool,
     pub(in crate::ui) dynamic_refresh_receiver: Option<Receiver<DynamicStateSnapshot>>,
+    /// Something the running scan reads has changed since it started, so its result is outdated.
+    pub(in crate::ui) dynamic_refresh_stale: bool,
     pub(in crate::ui) uninstall_receiver: Option<Receiver<UninstallResult>>,
+    // Completion wakes the UI. A running game must not keep the app repainting.
+    launch_results: Vec<Receiver<Option<String>>>,
     pub(in crate::ui) cache_clear_receiver: Option<Receiver<Result<u64, String>>>,
     pub(in crate::ui) offline_mode: bool,
     pub(in crate::ui) page_history: Vec<Page>,
@@ -644,11 +649,14 @@ pub struct DrydockApp {
     pub(in crate::ui) status_detail_open: bool,
     pub(in crate::ui) setup_hint_dismissed: bool,
     pub(in crate::ui) manual_update_check: bool,
+    gate_update_requested: bool,
     pub(in crate::ui) pending_confirm: Option<ConfirmAction>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::ui) enum ConfirmAction {
+    RelinkExecutable(u32),
+    RecreateDownloadFolder(u32, PathBuf),
     ClearCache,
     DiscardBrokenSettings,
     UninstallSteamService,
@@ -730,6 +738,7 @@ pub(in crate::ui) enum CrackTarget {
 /// Result of the Ubisoft "prepare" step: the activation code to paste into a ticket, and the exe
 /// directory the response token's `token.ini` will be installed into.
 pub(in crate::ui) struct UbisoftPrepared {
+    pub(in crate::ui) root: PathBuf,
     pub(in crate::ui) activation_code: String,
     pub(in crate::ui) exe_dir: PathBuf,
 }
@@ -1017,7 +1026,7 @@ impl DrydockApp {
             status_error,
             background_action: None,
             fix_apply_app: None,
-            pending_fix_apply: None,
+            pending_fixes: Default::default(),
             busy_label: None,
             details_app_id: None,
             store_details: None,
@@ -1081,13 +1090,16 @@ impl DrydockApp {
             cloud_provider: None,
             service_status: None,
             service_receiver: None,
+            service_owns_busy_label: false,
             download_job: None,
             download_paused: false,
             download_error: None,
             download_last: None,
             download_switch_pending: false,
             dynamic_refresh_receiver: None,
+            dynamic_refresh_stale: false,
             uninstall_receiver: None,
+            launch_results: Vec::new(),
             cache_clear_receiver: None,
             offline_mode: false,
             page_history: Vec::new(),
@@ -1099,6 +1111,7 @@ impl DrydockApp {
             status_detail_open: false,
             setup_hint_dismissed: false,
             manual_update_check: false,
+            gate_update_requested: false,
             pending_confirm: None,
         };
         if run_startup_tasks {
@@ -1111,6 +1124,9 @@ impl DrydockApp {
                 &app.paths.settings_dir(),
             ));
             app.start_login_status_check();
+            // Only needs GitHub, so it does not wait for the sign-in: when that is what is broken, the
+            // update is the way out.
+            app.start_update_check();
         }
         app.store_view = StoreView::from_settings(app.settings.store_list_view);
         // The catalogue as the proxy lists it; with a Hubcap key, its library joins it.
@@ -1681,7 +1697,10 @@ impl DrydockApp {
             }
             Err(TryRecvError::Disconnected) => {
                 self.update_receiver = None;
-                self.manual_update_check = false;
+                if std::mem::take(&mut self.manual_update_check) {
+                    self.status = "Update check ended unexpectedly.".into();
+                    self.status_error = true;
+                }
             }
             Err(TryRecvError::Empty) => {}
         }
@@ -1778,14 +1797,31 @@ impl DrydockApp {
         if self.offline_mode {
             return;
         }
-        if self.background_action.is_some() || !self.fixes_loaded {
+        if self.background_action.is_some() || self.uninstall_receiver.is_some() || !self.fixes_loaded {
             return;
         }
-        let Some(app_id) = self.pending_fix_apply.take() else {
+        let Some((app_id, root)) = self.pending_fixes.pop_front() else {
             return;
         };
+        if !self.pending_fixes.is_empty() {
+            self.ctx.request_repaint();
+        }
+        // Never fall back to another copy if the user moved or replaced this install.
+        if !self
+            .settings
+            .installed_games
+            .get(&app_id)
+            .is_some_and(|game| game.cracked && Path::new(&game.install_dir) == root)
+        {
+            self.status = format!(
+                "Skipped the pending fix because the installation of {} changed.",
+                self.app_display_name(app_id)
+            );
+            self.status_error = true;
+            return;
+        }
         if self.fix_for(app_id).is_some() {
-            self.apply_fix_for(app_id);
+            self.apply_fix_in(app_id, root);
         } else {
             self.status = format!(
                 "The cracked version of {} is downloaded, but no fix is offered for it any more.",
@@ -1837,6 +1873,7 @@ impl DrydockApp {
             self.service_status.as_ref().map(|status| status.state),
             Some(SteamServiceState::Current)
         );
+        self.service_owns_busy_label = true;
         self.busy_label = Some(
             if reinstall {
                 "Reinstalling the Steam Service…"
@@ -1870,6 +1907,7 @@ impl DrydockApp {
         if self.service_receiver.is_some() {
             return;
         }
+        self.service_owns_busy_label = true;
         self.busy_label = Some("Removing the Steam Service…".into());
         self.service_receiver = Some(self.spawn_with_repaint(move || {
             stop_steam(&root).map_err(|error| error.to_string())?;
@@ -1912,6 +1950,7 @@ impl DrydockApp {
         self.service_receiver = Some(receiver);
         // Naming the second half matters: fetching the depot package is the slow part (the upstream
         // builds it on demand), so without this the button looks stuck on a large title.
+        self.service_owns_busy_label = true;
         self.busy_label = Some(match source {
             Some(source) => format!(
                 "Adding {name} to Steam from {} and caching its manifests…",
@@ -2038,6 +2077,7 @@ impl DrydockApp {
         let name = self.app_display_name(app_id);
         let (sender, receiver) = mpsc::channel();
         self.service_receiver = Some(receiver);
+        self.service_owns_busy_label = true;
         self.busy_label = Some(format!(
             "Adding the cracked version of {name} to Steam and caching its manifests…"
         ));
@@ -2134,6 +2174,9 @@ impl DrydockApp {
     /// Adds a Lua and/or depot manifests the user picks from disk. `app_id` is the game whose page this
     /// was started from; from the library, the game is taken from the Lua.
     pub(in crate::ui) fn add_own_unlock(&mut self, app_id: Option<u32>) {
+        if !self.require_online() {
+            return;
+        }
         let Some(root) = self.steam_root_or_error("Steam was not found. Select its folder in Settings.")
         else {
             return;
@@ -2190,6 +2233,14 @@ impl DrydockApp {
         root
     }
 
+    /// Takes the busy overlay down only if the service action put it up: the silent status check must
+    /// not lift the lock another action, such as an uninstall, still relies on.
+    fn release_service_busy_label(&mut self) {
+        if std::mem::take(&mut self.service_owns_busy_label) {
+            self.busy_label = None;
+        }
+    }
+
     pub(in crate::ui) fn poll_service_action(&mut self) {
         let Some(receiver) = self.service_receiver.as_ref() else {
             return;
@@ -2197,7 +2248,7 @@ impl DrydockApp {
         match receiver.try_recv() {
             Ok(result) => {
                 self.service_receiver = None;
-                self.busy_label = None;
+                self.release_service_busy_label();
                 match result {
                     Ok(ServiceOutcome::Status { status, note }) => {
                         if !note.is_empty() {
@@ -2253,7 +2304,7 @@ impl DrydockApp {
             }
             Err(TryRecvError::Disconnected) => {
                 self.service_receiver = None;
-                self.busy_label = None;
+                self.release_service_busy_label();
                 self.status = "The Steam Service action ended unexpectedly".into();
                 self.status_error = true;
             }
@@ -2266,6 +2317,7 @@ impl DrydockApp {
     /// One directory listing, kept off the render path. Everything that asks "is this app added?"
     /// reads the cached set via [`Self::is_app_added`].
     pub(in crate::ui) fn refresh_plugin_luas(&mut self) {
+        self.outdate_running_scan();
         self.plugin_luas = self
             .steam
             .root
@@ -2285,8 +2337,14 @@ impl DrydockApp {
         self.plugin_luas.contains(&app_id) || self.settings.added_apps.contains_key(&app_id)
     }
 
+    /// Makes a scan that is still running start over: it began before the change just made.
+    pub(in crate::ui) fn outdate_running_scan(&mut self) {
+        self.dynamic_refresh_stale = self.dynamic_refresh_receiver.is_some();
+    }
+
     pub(in crate::ui) fn refresh_dynamic_state(&mut self) {
         if self.dynamic_refresh_receiver.is_some() {
+            self.outdate_running_scan();
             return;
         }
         let steam = self.steam.clone();
@@ -2317,6 +2375,10 @@ impl DrydockApp {
         match receiver.try_recv() {
             Ok(snapshot) => {
                 self.dynamic_refresh_receiver = None;
+                if std::mem::take(&mut self.dynamic_refresh_stale) {
+                    self.refresh_dynamic_state();
+                    return;
+                }
                 self.cloud_dll_status = snapshot.cloud_dll_status;
                 self.cloud_provider = snapshot.cloud_provider;
                 self.plugin_luas = snapshot.plugin_luas;
@@ -2334,7 +2396,10 @@ impl DrydockApp {
                     self.refresh_service_status();
                 }
             }
-            Err(TryRecvError::Disconnected) => self.dynamic_refresh_receiver = None,
+            Err(TryRecvError::Disconnected) => {
+                self.dynamic_refresh_receiver = None;
+                self.dynamic_refresh_stale = false;
+            }
             Err(TryRecvError::Empty) => {}
         }
     }
@@ -2557,13 +2622,25 @@ impl DrydockApp {
     /// Lets the user in: the login screen gives way to the app, and the start-up work that needs
     /// the proxy begins — once.
     pub(in crate::ui) fn open_app(&mut self) {
+        self.gate_update_requested = false;
+        let reconnecting = self.offline_mode;
         self.login_gate = LoginGate::Open;
         self.offline_mode = false;
         self.set_artwork_online(true);
+        if reconnecting {
+            self.status = "Connected".into();
+            self.status_error = false;
+        }
         if self.online_work_started {
             return;
         }
         self.online_work_started = true;
+        self.featured_error = None;
+        if self.page == Page::Details
+            && let Some(id) = self.details_app_id
+        {
+            self.open_details(id);
+        }
         self.start_update_check();
         self.start_denuvo_refresh(false);
         self.start_catalog_refresh(false);
@@ -2578,6 +2655,19 @@ impl DrydockApp {
 
     /// Enters offline mode without starting proxy/network jobs, landing straight on the Library.
     pub(in crate::ui) fn open_app_offline(&mut self) {
+        self.stay_offline();
+        if let Some(ids) = read_denuvo_appids(&self.paths.cache_dir().join("denuvo-appids.json")) {
+            self.denuvo_appids = ids.into_iter().collect();
+            self.denuvo_loaded = true;
+            self.rebuild_denuvo_catalog_indices();
+        }
+        self.page = Page::Library;
+        self.status = "Offline mode — showing your local library".into();
+        self.status_error = false;
+    }
+
+    fn stay_offline(&mut self) {
+        self.gate_update_requested = false;
         self.login_gate = LoginGate::Open;
         self.offline_mode = true;
         self.set_artwork_online(false);
@@ -2587,15 +2677,16 @@ impl DrydockApp {
         self.login_receiver = None;
         self.cancel_cloud_oauth();
         self.pause_download();
-        self.page = Page::Library;
-        self.status = "Offline mode — showing your local library".into();
-        self.status_error = false;
     }
 
     /// Gives an actionable explanation for online-only actions while offline.
     pub(in crate::ui) fn require_online(&mut self) -> bool {
         if self.offline_mode {
-            self.status = "This action needs a connection. Use RECONNECT to leave offline mode.".into();
+            self.status = if self.login_status_receiver.is_some() {
+                "Still reconnecting. Please wait for the connection check to finish.".into()
+            } else {
+                "This action needs a connection. Use RECONNECT to leave offline mode.".into()
+            };
             self.status_error = true;
             false
         } else {
@@ -2612,21 +2703,39 @@ impl DrydockApp {
         }
     }
 
-    /// Leaves offline mode and resumes online checks (sign-in if needed, otherwise start-up jobs).
+    /// Keep local actions available, but only the status check may go online until it succeeds.
     pub(in crate::ui) fn reconnect_online(&mut self) {
-        self.offline_mode = false;
-        self.featured_error = None;
+        if !self.offline_mode {
+            return;
+        }
         self.status = "Reconnecting…".into();
         self.status_error = false;
-        if self.login_offer.as_ref().is_some_and(|offer| offer.available) && self.discord_session.is_none() {
-            self.login_gate = LoginGate::Checking;
-            self.start_login_status_check();
-        } else if self.login_offer.is_none() {
-            self.start_login_status_check();
-        } else {
-            self.open_app();
-            self.start_update_check();
+        self.start_login_status_check();
+    }
+
+    fn login_status_failed(&mut self, error: String) {
+        if self.login_gate != LoginGate::Open {
+            self.login_gate = LoginGate::Offline(error);
+        } else if self.offline_mode || !self.online_work_started {
+            self.stay_offline();
+            self.status = format!("Could not reconnect: {error}");
+            self.status_error = true;
         }
+    }
+
+    /// The proxy blocked the signed-in account: forgets its session, says so, and asks the proxy again
+    /// without it, so the user can sign in with another account.
+    pub(in crate::ui) fn drop_banned_session(&mut self) {
+        drydock_core::login::forget_session(&drydock_core::login::session_path(&self.paths.settings_dir()));
+        self.discord_session = None;
+        let message = ProxyError::Banned.to_string();
+        self.login_error = Some(message.clone());
+        self.status = message;
+        self.status_error = true;
+        if !self.offline_mode {
+            self.login_gate = LoginGate::Checking;
+        }
+        self.start_login_status_check();
     }
 
     pub(in crate::ui) fn poll_login_status(&mut self) {
@@ -2650,43 +2759,28 @@ impl DrydockApp {
                         // proxy refuses later still brings the login back via `take_login_required`).
                         // Someone reconnecting from offline mode without a session goes straight to
                         // sign-in instead of firing doomed startup requests first.
-                        let reconnecting_from_offline =
-                            self.login_gate == LoginGate::Open && !self.online_work_started;
                         let sign_in = offer.required
                             && self.discord_session.is_none()
-                            && (self.login_gate != LoginGate::Open || !self.online_work_started);
+                            && (self.offline_mode
+                                || self.login_gate != LoginGate::Open
+                                || !self.online_work_started);
                         self.login_offer = Some(offer);
                         if sign_in {
+                            self.offline_mode = false;
                             self.login_gate = LoginGate::SignIn;
                         } else {
                             self.open_app();
-                            if reconnecting_from_offline {
-                                self.start_update_check();
-                            }
                         }
                     }
                     // A build without a proxy, or a proxy without the login: nothing to sign in to.
                     Ok(None) => self.open_app(),
-                    Err(error) => {
-                        if self.login_gate != LoginGate::Open {
-                            self.login_gate = LoginGate::Offline(error);
-                        } else if !self.online_work_started {
-                            self.offline_mode = true;
-                            self.status = format!("Could not reconnect: {error}");
-                            self.status_error = true;
-                        }
-                    }
+                    Err(error) if error == ProxyError::Banned.to_string() => self.drop_banned_session(),
+                    Err(error) => self.login_status_failed(error),
                 }
             }
             Err(TryRecvError::Disconnected) => {
                 self.login_status_receiver = None;
-                if self.login_gate == LoginGate::Checking {
-                    self.login_gate = LoginGate::Offline("Connection check ended unexpectedly.".into());
-                } else if !self.online_work_started {
-                    self.offline_mode = true;
-                    self.status = "Could not reconnect: connection check ended unexpectedly.".into();
-                    self.status_error = true;
-                }
+                self.login_status_failed("Connection check ended unexpectedly.".into());
             }
             Err(TryRecvError::Empty) => {}
         }
@@ -2781,6 +2875,7 @@ impl DrydockApp {
         self.image_textures.forget_retired(ui.ctx());
         self.poll_dynamic_refresh();
         self.poll_uninstall();
+        self.poll_game_launches();
         self.poll_cache_clear();
         self.poll_background_action();
         self.apply_pending_fix();
@@ -2814,6 +2909,9 @@ impl DrydockApp {
             ));
             self.discord_session = None;
             self.login_gate = LoginGate::SignIn;
+        }
+        if drydock_core::login::take_banned() && !self.offline_mode && self.login_receiver.is_none() {
+            self.drop_banned_session();
         }
         self.poll_download();
         self.poll_add_game();

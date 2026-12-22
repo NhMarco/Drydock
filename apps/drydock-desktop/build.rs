@@ -105,8 +105,11 @@ fn brand_directory(workspace: &Path) -> Option<PathBuf> {
 /// A brand file, checked.
 struct Spec {
     file: PathBuf,
+    // Validate the brand on every host. Only Windows embeds these fields in executable metadata.
+    #[cfg_attr(not(windows), allow(dead_code))]
     name: String,
     tagline: Option<String>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     description: Option<String>,
     logo_is_wordmark: Option<bool>,
     /// The invite link; an empty string in the file means "no button", as does leaving it out.

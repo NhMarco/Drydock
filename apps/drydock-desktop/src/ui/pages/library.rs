@@ -376,11 +376,24 @@ impl DrydockApp {
     /// Launches a library game: a stored `.exe` (for games activated outside Steam) wins; otherwise
     /// Steam is asked to run the App ID.
     pub(in crate::ui) fn launch_library_game(&mut self, app_id: u32) {
+        let executable = self.settings.launch_paths.get(&app_id).map(PathBuf::from);
+        if let Some(exe) = &executable
+            && !exe.is_file()
+        {
+            self.status = format!(
+                "Cannot find the game at {}. Choose RELINK .EXE to update the path.",
+                exe.display()
+            );
+            self.pending_confirm = Some(ConfirmAction::RelinkExecutable(app_id));
+            self.status_error = true;
+            return;
+        }
         if !self.confirm_uncracked_launch(app_id) {
             return;
         }
-        if let Some(path) = self.settings.launch_paths.get(&app_id).cloned() {
-            let exe = PathBuf::from(&path);
+        if let Some(exe) = executable {
+            let uses_wine = cfg!(target_os = "linux")
+                && exe.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
             let result = drydock_core::game_launch::game_command(
                 &exe,
                 app_id,
@@ -389,15 +402,34 @@ impl DrydockApp {
             )
             .and_then(|mut command| command.spawn());
             match result {
-                Ok(_) => {
+                Ok(mut child) => {
+                    if cfg!(target_os = "linux") {
+                        let started = Instant::now();
+                        self.launch_results.push(self.spawn_with_repaint(move || {
+                            let exit = child.wait();
+                            if started.elapsed() > Duration::from_secs(5) {
+                                return None;
+                            }
+                            let runner = if uses_wine { "Wine" } else { "The game" };
+                            match exit {
+                                Ok(status) if status.success() => None,
+                                Ok(status) => Some(format!(
+                                    "{runner} exited immediately ({status}) while starting {}.",
+                                    exe.display()
+                                )),
+                                Err(error) => Some(format!(
+                                    "Could not check the launch of {}: {error}",
+                                    exe.display()
+                                )),
+                            }
+                        }));
+                    }
                     self.status = "Launching the game".into();
                     self.status_error = false;
                 }
                 Err(error) => {
                     self.status = format!("The game could not be launched: {error}");
-                    if cfg!(target_os = "linux")
-                        && exe.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-                    {
+                    if uses_wine {
                         self.status.push_str(
                             ". Check the Wine executable in Settings and make sure Wine is installed.",
                         );
@@ -417,6 +449,18 @@ impl DrydockApp {
                 self.status_error = true;
             }
         }
+    }
+
+    pub(in crate::ui) fn poll_game_launches(&mut self) {
+        self.launch_results.retain(|receiver| match receiver.try_recv() {
+            Ok(Some(error)) => {
+                self.status = error;
+                self.status_error = true;
+                false
+            }
+            Ok(None) | Err(TryRecvError::Disconnected) => false,
+            Err(TryRecvError::Empty) => true,
+        });
     }
 
     /// Warns before launching a game Drydock downloaded that has no crack deployed, because it will
@@ -507,9 +551,6 @@ impl DrydockApp {
     /// late — Steam has already decided to fetch them itself. Restoring from the local store keeps a
     /// reinstall instant and works with no network at all.
     pub(in crate::ui) fn install_steam_game(&mut self, app_id: u32) {
-        if !self.require_online() {
-            return;
-        }
         let restored = match self.steam.root.clone() {
             Some(root) => restore_payload_into_steam(&self.payload_store, &root, app_id),
             None => Ok((false, 0)),
@@ -596,6 +637,7 @@ impl DrydockApp {
             self.settings = previous;
             return;
         }
+        self.pending_fixes.retain(|(id, _)| *id != app_id);
         if self.library_selected == Some(app_id) {
             self.library_selected = None;
         }
@@ -680,6 +722,7 @@ impl DrydockApp {
             return;
         }
         self.settings.installed_games.remove(&app_id);
+        self.pending_fixes.retain(|(id, _)| *id != app_id);
         self.settings
             .download_queue
             .retain(|queued| queued.app_id != app_id);
@@ -926,6 +969,7 @@ impl DrydockApp {
                 self.busy_label = None;
                 match result {
                     Ok(outcome) => {
+                        self.pending_fixes.retain(|(id, _)| *id != outcome.app_id);
                         self.settings.installed_games.insert(
                             outcome.app_id,
                             drydock_core::InstalledGame {

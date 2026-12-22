@@ -6,6 +6,18 @@ impl DrydockApp {
     /// game's install folder, on a background thread. The game may be installed by Steam or by the
     /// app's own downloader.
     pub(in crate::ui) fn apply_fix_for(&mut self, app_id: u32) {
+        let Some(install_dir) =
+            crate::downloads::installed_directory(&self.settings, &self.manifests, app_id)
+        else {
+            self.status =
+                branded!("Install the game through Steam or {product} before applying its fix.").into();
+            self.status_error = true;
+            return;
+        };
+        self.apply_fix_in(app_id, install_dir);
+    }
+
+    pub(in crate::ui) fn apply_fix_in(&mut self, app_id: u32, install_dir: PathBuf) {
         if !self.require_online() {
             return;
         }
@@ -18,14 +30,11 @@ impl DrydockApp {
         else {
             return;
         };
-        let Some(install_dir) =
-            crate::downloads::installed_directory(&self.settings, &self.manifests, app_id)
-        else {
-            self.status =
-                branded!("Install the game through Steam or {product} before applying its fix.").into();
+        if !install_dir.is_dir() {
+            self.status = format!("The game folder is missing: {}", install_dir.display());
             self.status_error = true;
             return;
-        };
+        }
         let Some(denuvo) = self.fix_for(app_id).and_then(|fix| fix.denuvo.clone()) else {
             self.status = "No fix is offered for this game.".into();
             self.status_error = true;
@@ -82,11 +91,7 @@ impl DrydockApp {
         {
             return;
         }
-        self.activation_request_code.clear();
-        self.activation_root = None;
-        self.verified_entitlement = None;
-        self.entitlement_success_app = None;
-        self.response_code = std::array::from_fn(|_| String::new());
+        self.invalidate_activation();
         self.status = "Verifying the game folder…".into();
         self.status_error = false;
         self.busy_label = Some("Verifying the game folder…".into());
@@ -342,7 +347,8 @@ impl DrydockApp {
         }
         // The verified payload installs into the game folder resolved when the request code was
         // generated (a Steam install or a foreign one).
-        let Some(target_root) = self.activation_root.clone() else {
+        let Some(target_root) = self.confirmed_activation_root(app_id) else {
+            self.invalidate_activation();
             self.status = "Verify the game folder and generate a request code first.".into();
             self.status_error = true;
             return;
@@ -442,6 +448,56 @@ impl DrydockApp {
         self.navigate_to(Page::Activation);
     }
 
+    fn invalidate_activation(&mut self) {
+        self.activation_verify = None;
+        self.activation_request_code.clear();
+        self.activation_root = None;
+        self.pending_crack = None;
+        self.ubisoft_activation_code.clear();
+        self.ubisoft_exe_dir = None;
+        self.verified_entitlement = None;
+        self.entitlement_success_app = None;
+        self.response_code = Default::default();
+    }
+
+    fn confirmed_activation_root(&self, app_id: u32) -> Option<PathBuf> {
+        let root = self.activation_root.as_ref()?;
+        (self.selected_app == Some(app_id) && root == Path::new(&self.activation_path) && root.is_dir())
+            .then(|| root.clone())
+    }
+
+    // Both providers share the folder field. Only a deliberate change invalidates a request,
+    // so unrelated library refreshes still preserve codes.
+    fn activation_folder_field(&mut self, ui: &mut egui::Ui, width: f32, hint: &str) {
+        ui.horizontal(|ui| {
+            let mut changed = ui
+                .add_sized(
+                    [(width - 132.0).max(200.0), 40.0],
+                    egui::TextEdit::singleline(&mut self.activation_path)
+                        .hint_text(hint)
+                        .margin(egui::Margin::symmetric(12, 10)),
+                )
+                .changed();
+            if ui
+                .add_sized([120.0, 40.0], ghost_button("CHOOSE FOLDER"))
+                .clicked()
+                && let Some(folder) = rfd::FileDialog::new().pick_folder()
+                && folder != Path::new(&self.activation_path)
+            {
+                self.activation_path = folder.display().to_string();
+                changed = true;
+            }
+            if changed
+                || self
+                    .activation_root
+                    .as_ref()
+                    .is_some_and(|root| root != Path::new(&self.activation_path))
+            {
+                self.invalidate_activation();
+            }
+        });
+    }
+
     /// Selects a game for activation: fills the search field with its name (collapsing the result
     /// list), prefills the registered install folder, and resets any in-flight code state.
     pub(in crate::ui) fn select_activation_game(&mut self, app_id: u32) {
@@ -452,12 +508,7 @@ impl DrydockApp {
             .unwrap_or_else(|| format!("APP {app_id}"));
         self.selected_app = Some(app_id);
         self.activation_search = name;
-        self.activation_verify = None;
-        self.activation_request_code.clear();
-        self.activation_root = None;
-        self.verified_entitlement = None;
-        self.entitlement_success_app = None;
-        self.response_code = std::array::from_fn(|_| String::new());
+        self.invalidate_activation();
         self.activation_path = crate::downloads::installed_directory(&self.settings, &self.manifests, app_id)
             .map(|path| path.display().to_string())
             .unwrap_or_default();
@@ -486,7 +537,10 @@ impl DrydockApp {
                 (ActivationProvider::Ubisoft, "UBISOFT"),
                 (ActivationProvider::Ea, "EA"),
             ] {
-                if activation_segment(ui, label, self.activation_provider == provider) {
+                if activation_segment(ui, label, self.activation_provider == provider)
+                    && self.activation_provider != provider
+                {
+                    self.invalidate_activation();
                     self.activation_provider = provider;
                 }
             }
@@ -521,23 +575,11 @@ impl DrydockApp {
                 ui.add_space(16.0);
                 section_label(ui, "GAME FOLDER");
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let field_width = (selector_width - 132.0).max(200.0);
-                    ui.add_sized(
-                        [field_width, 40.0],
-                        egui::TextEdit::singleline(&mut self.activation_path)
-                            .hint_text("…\\steamapps\\common\\Game  (or the repack folder)")
-                            .margin(egui::Margin::symmetric(12, 10)),
-                    );
-                    if ui
-                        .add_sized([120.0, 40.0], ghost_button("CHOOSE FOLDER"))
-                        .clicked()
-                        && let Some(folder) = rfd::FileDialog::new().pick_folder()
-                    {
-                        self.activation_path = folder.display().to_string();
-                        self.activation_root = None;
-                    }
-                });
+                self.activation_folder_field(
+                    ui,
+                    selector_width,
+                    "…\\steamapps\\common\\Game  (or the repack folder)",
+                );
 
                 ui.add_space(14.0);
                 let previous_verify = self.settings.verify_before_activation;
@@ -711,23 +753,7 @@ impl DrydockApp {
                 ui.add_space(16.0);
                 section_label(ui, "GAME FOLDER");
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let field_width = (selector_width - 132.0).max(200.0);
-                    ui.add_sized(
-                        [field_width, 40.0],
-                        egui::TextEdit::singleline(&mut self.activation_path)
-                            .hint_text("…\\steamapps\\common\\Game")
-                            .margin(egui::Margin::symmetric(12, 10)),
-                    );
-                    if ui
-                        .add_sized([120.0, 40.0], ghost_button("CHOOSE FOLDER"))
-                        .clicked()
-                        && let Some(folder) = rfd::FileDialog::new().pick_folder()
-                    {
-                        self.activation_path = folder.display().to_string();
-                        self.ubisoft_activation_code.clear();
-                    }
-                });
+                self.activation_folder_field(ui, selector_width, "…\\steamapps\\common\\Game");
 
                 ui.add_space(14.0);
                 ui.label(
@@ -830,17 +856,15 @@ impl DrydockApp {
         if self.ubisoft_prepare_receiver.is_some() || self.activation_verify_receiver.is_some() {
             return;
         }
-        self.ubisoft_activation_code.clear();
-        self.ubisoft_exe_dir = None;
-        self.verified_entitlement = None;
-        self.response_code = std::array::from_fn(|_| String::new());
+        self.invalidate_activation();
         self.status = "Preparing Ubisoft activation…".into();
         self.status_error = false;
         self.busy_label = Some("Adding magicfiles and launching the game…".into());
         let settings_directory = self.paths.settings_dir();
         let picked = self.settings.picked_executables.get(&app_id).cloned();
+        let wine = self.settings.wine_executable.clone();
         self.ubisoft_prepare_receiver = Some(self.spawn_with_repaint(move || {
-            prepare_ubisoft(app_id, &chosen, picked.as_deref(), &settings_directory)
+            prepare_ubisoft(app_id, &chosen, picked.as_deref(), &settings_directory, &wine)
         }));
     }
 
@@ -854,6 +878,8 @@ impl DrydockApp {
                 self.busy_label = None;
                 match result {
                     Ok(prepared) => {
+                        self.activation_path = prepared.root.display().to_string();
+                        self.activation_root = Some(prepared.root);
                         self.ubisoft_activation_code = prepared.activation_code;
                         self.ubisoft_exe_dir = Some(prepared.exe_dir);
                         self.status =
@@ -882,7 +908,12 @@ impl DrydockApp {
         if self.activation_verify_receiver.is_some() {
             return;
         }
-        let Some(target) = self.ubisoft_exe_dir.clone() else {
+        let Some(target) = self.ubisoft_exe_dir.clone().filter(|dir| {
+            self.confirmed_activation_root(app_id)
+                .is_some_and(|root| dir.starts_with(root))
+                && dir.is_dir()
+        }) else {
+            self.invalidate_activation();
             self.status = "Prepare the Ubisoft activation first.".into();
             self.status_error = true;
             return;

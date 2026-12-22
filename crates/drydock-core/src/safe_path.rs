@@ -246,6 +246,20 @@ impl WriteRoot {
     }
 
     pub(crate) fn replace(&self, source: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+        self.replace_file(source, target, None)
+    }
+
+    pub(crate) fn restore(&self, backup: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+        let permissions = cap_std::fs::Permissions::from_std(std::fs::metadata(backup)?.permissions());
+        self.replace_file(backup, target, Some(permissions))
+    }
+
+    fn replace_file(
+        &self,
+        source: &std::path::Path,
+        target: &std::path::Path,
+        original_permissions: Option<cap_std::fs::Permissions>,
+    ) -> std::io::Result<()> {
         let relative = self.relative_unlinked(target)?;
         if let Some(parent) = relative.parent() {
             self.create_dir_all_at(parent)?;
@@ -258,15 +272,18 @@ impl WriteRoot {
                 cap_std::fs::OpenOptions::new().write(true).create_new(true),
             )?;
             std::io::copy(&mut std::fs::File::open(source)?, &mut output)?;
-            // Preserve executable/read-only bits when replacing an existing file or restoring a backup.
-            let permissions = self
-                .dir
-                .metadata(relative)
-                .map(|meta| meta.permissions())
-                .or_else(|_| {
-                    std::fs::metadata(source)
-                        .map(|meta| cap_std::fs::Permissions::from_std(meta.permissions()))
-                })?;
+            // A rollback may be replacing a newly created file with different permissions.
+            let permissions = match original_permissions {
+                Some(permissions) => permissions,
+                None => self
+                    .dir
+                    .metadata(relative)
+                    .map(|meta| meta.permissions())
+                    .or_else(|_| {
+                        std::fs::metadata(source)
+                            .map(|meta| cap_std::fs::Permissions::from_std(meta.permissions()))
+                    })?,
+            };
             output.set_permissions(permissions)?;
             output.sync_all()?;
             drop(output);

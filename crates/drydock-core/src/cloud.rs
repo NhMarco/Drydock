@@ -234,7 +234,11 @@ fn write_settings_to(dir: &Path, settings: &CloudSettings) -> Result<(), CloudEr
     let config_path = dir.join("config.json");
 
     // Preserve unrelated top-level keys and the per-provider token_paths registry.
-    let mut document = read_json_object(&config_path);
+    let mut document = match fs::read(&config_path) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(error) => return Err(error.into()),
+    };
     let mut token_paths = document
         .get("token_paths")
         .and_then(|value| value.as_object())
@@ -249,6 +253,7 @@ fn write_settings_to(dir: &Path, settings: &CloudSettings) -> Result<(), CloudEr
         serde_json::Value::String(provider.config_key().to_owned()),
     );
 
+    let mut credentials_to_write = None;
     match settings {
         CloudSettings::Folder { path } => {
             document.insert("sync_path".to_owned(), serde_json::Value::String(path.clone()));
@@ -262,8 +267,8 @@ fn write_settings_to(dir: &Path, settings: &CloudSettings) -> Result<(), CloudEr
                 _ => "s3_credentials.json",
             };
             let credentials_path = dir.join(file_name);
-            write_credentials(&credentials_path, provider, credentials)?;
             let credentials_string = credentials_path.to_string_lossy().into_owned();
+            credentials_to_write = Some((credentials_path, credentials));
             document.insert(
                 "token_path".to_owned(),
                 serde_json::Value::String(credentials_string.clone()),
@@ -289,7 +294,36 @@ fn write_settings_to(dir: &Path, settings: &CloudSettings) -> Result<(), CloudEr
     document.insert("token_paths".to_owned(), serde_json::Value::Object(token_paths));
 
     let serialized = serde_json::to_string_pretty(&serde_json::Value::Object(document))?;
-    write_atomic(&config_path, serialized.as_bytes())?;
+    let save_config = || write_atomic(&config_path, serialized.as_bytes());
+    if let Some((path, credentials)) = credentials_to_write {
+        with_credentials(
+            &path,
+            |stage| write_credentials(stage, provider, credentials),
+            save_config,
+        )
+    } else {
+        save_config()
+    }
+}
+
+/// Keep the DLL's fixed credential filenames. Restore the previous file if publishing
+/// the matching config fails, including when switching accounts for the same provider.
+fn with_credentials(
+    path: &Path,
+    stage: impl FnOnce(&Path) -> Result<(), CloudError>,
+    save_config: impl FnOnce() -> Result<(), CloudError>,
+) -> Result<(), CloudError> {
+    let dir = path.parent().ok_or(CloudError::NoConfigDir)?;
+    let staging = tempfile::tempdir_in(dir)?;
+    let staged = staging.path().join("credentials");
+    stage(&staged)?;
+    let mut transaction = crate::file_transaction::FileTransaction::backed_up_in_root(dir)?;
+    transaction.replace(&staged, path)?;
+    if let Err(error) = save_config() {
+        transaction.rollback()?;
+        return Err(error);
+    }
+    transaction.commit();
     Ok(())
 }
 
@@ -431,21 +465,15 @@ pub struct DownloadedDll {
     pub sha256: String,
 }
 
-fn read_json_object(path: &Path) -> serde_json::Map<String, serde_json::Value> {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default()
-}
-
 fn write_atomic(path: &Path, data: &[u8]) -> Result<(), CloudError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_extension(format!("{}.new", std::process::id()));
-    fs::write(&temporary, data)?;
-    persist(&temporary, path)
+    let dir = path.parent().ok_or(CloudError::NoConfigDir)?;
+    fs::create_dir_all(dir)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
+    temporary.write_all(data)?;
+    temporary.as_file().sync_all()?;
+    // A copy fallback could truncate a working config before failing.
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 fn persist(temporary: &Path, target: &Path) -> Result<(), CloudError> {
@@ -626,6 +654,21 @@ pub struct CloudAuthorization {
 }
 
 impl CloudAuthorization {
+    /// Publish the new account and its configuration as one operation.
+    pub fn save_and_configure(self) -> Result<(), CloudError> {
+        let dir = self.token_path.parent().ok_or(CloudError::NoConfigDir)?;
+        let settings = CloudSettings::OAuth {
+            provider: self.provider,
+            token_path: self.token_path.to_string_lossy().into_owned(),
+        };
+        with_credentials(
+            &self.token_path,
+            |stage| write_token_file(stage, self.token_json.as_bytes()),
+            || write_settings_to(dir, &settings),
+        )
+    }
+
+    /// Store only the token for a caller managing its own configuration.
     pub fn save(self) -> Result<CloudSettings, CloudError> {
         write_token_file(&self.token_path, self.token_json.as_bytes())?;
         Ok(CloudSettings::OAuth {
@@ -808,6 +851,8 @@ fn capture_authorization_code(
             }
             Err(error) => return Err(error.into()),
         };
+        // On Windows an accepted connection inherits the listener's non-blocking mode.
+        stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(Duration::from_millis(250)))?;
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
         let target = match read_oauth_target(&mut stream, cancel)? {
@@ -1139,6 +1184,41 @@ pub(crate) fn url_decode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_account_switch_preserves_credentials_and_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join("google_tokens.json");
+        let config_path = dir.path().join("config.json");
+        let auth = |token: &str| CloudAuthorization {
+            provider: CloudProvider::GoogleDrive,
+            token_path: token_path.clone(),
+            token_json: token.to_owned(),
+        };
+        auth("first").save_and_configure().unwrap();
+        let previous = fs::read(&token_path).unwrap();
+        let config = fs::read(&config_path).unwrap();
+        let result = with_credentials(
+            &token_path,
+            |stage| write_token_file(stage, b"second"),
+            || {
+                assert_ne!(fs::read(&token_path).unwrap(), previous);
+                Err(std::io::Error::other("config write failed").into())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&config_path).unwrap(), config);
+        assert_eq!(fs::read(&token_path).unwrap(), previous);
+
+        fs::write(&config_path, b"{").unwrap();
+        assert!(auth("second").save_and_configure().is_err());
+        assert_eq!(fs::read(&config_path).unwrap(), b"{");
+        assert_eq!(fs::read(&token_path).unwrap(), previous);
+        fs::remove_file(&token_path).unwrap();
+        assert!(auth("third").save_and_configure().is_err());
+        assert!(!token_path.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn cancelled_oauth_does_not_open_browser_or_wait_for_callback() {

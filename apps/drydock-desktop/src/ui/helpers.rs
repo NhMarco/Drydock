@@ -472,6 +472,7 @@ pub(in crate::ui) fn prepare_ubisoft(
     chosen: &Path,
     picked: Option<&str>,
     settings_directory: &Path,
+    wine: &str,
 ) -> Result<UbisoftPrepared, StepError> {
     if !chosen.is_dir() {
         return Err("Select the game's folder first.".to_owned().into());
@@ -488,17 +489,29 @@ pub(in crate::ui) fn prepare_ubisoft(
         .ok_or_else(|| "Could not resolve the game executable's folder.".to_owned())?
         .to_path_buf();
 
+    let command = drydock_core::game_launch::game_command(
+        &exe,
+        app_id,
+        wine,
+        &settings_directory.join("wine-prefixes"),
+    )
+    .map_err(|error| error.to_string())?;
     let magic = ProxyClient::new()
         .and_then(|client| client.magicfiles(app_id))
         .map_err(|error| error.to_string())?;
     install_magicfiles(&magic, &exe_dir).map_err(|error| error.to_string())?;
     clear_previous_token_files(&exe_dir);
-    let token_request =
-        run_and_capture_token_request(&exe, Duration::from_secs(180)).map_err(|error| error.to_string())?;
+    let token_request = drydock_core::ubisoft::run_and_capture_token_request_with_command(
+        &exe,
+        command,
+        Duration::from_secs(180),
+    )
+    .map_err(|error| error.to_string())?;
     let activation_code = ActivationRequestService::new(settings_directory)
         .and_then(|service| service.generate_ubisoft_delivery_code(app_id, &token_request))
         .map_err(|error| error.to_string())?;
     Ok(UbisoftPrepared {
+        root,
         activation_code,
         exe_dir,
     })

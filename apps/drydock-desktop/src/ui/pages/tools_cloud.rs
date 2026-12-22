@@ -45,6 +45,7 @@ impl DrydockApp {
     /// the whole DLL with SHA-256 and `current_provider` re-read and re-parsed `config.json` on every
     /// single frame — 60 times a second for as long as the page was open.
     pub(in crate::ui) fn refresh_cloud_state(&mut self) {
+        self.outdate_running_scan();
         self.cloud_dll_status = self.steam.root.as_deref().map(cloud::dll_status);
         self.cloud_provider = cloud::current_provider();
     }
@@ -163,10 +164,11 @@ impl DrydockApp {
                     self.status_error = false;
                     return;
                 }
-                match result
-                    .and_then(|authorization| authorization.save().map_err(|error| error.to_string()))
-                    .and_then(|settings| cloud::write_settings(&settings).map_err(|error| error.to_string()))
-                {
+                match result.and_then(|authorization| {
+                    authorization
+                        .save_and_configure()
+                        .map_err(|error| error.to_string())
+                }) {
                     Ok(()) => {
                         self.status = "Cloud sign-in complete and saved. Restart Steam to apply.".into();
                         self.status_error = false;

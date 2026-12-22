@@ -173,6 +173,7 @@ mod tests {
         QueuedDownload {
             app_id,
             name: format!("Game {app_id}"),
+            install_dir: None,
             cracked: false,
             source: String::new(),
         }

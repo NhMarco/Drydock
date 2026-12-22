@@ -500,7 +500,9 @@ impl DrydockApp {
                         ui.label(RichText::new(format!("v{APP_VERSION}")).size(10.0).color(MUTED));
                         if self.offline_mode {
                             ui.add_space(8.0);
-                            if nav_link(ui, "RECONNECT", false)
+                            if self.login_status_receiver.is_some() {
+                                ui.label(RichText::new("RECONNECTING…").size(10.0).color(MUTED));
+                            } else if nav_link(ui, "RECONNECT", false)
                                 .on_hover_text("Reconnect to the server")
                                 .clicked()
                             {
@@ -553,7 +555,12 @@ impl DrydockApp {
             ));
         }
 
-        if self.offline_mode {
+        if self.offline_mode && self.login_status_receiver.is_some() {
+            env_warnings.push(Notification::warn(
+                "Reconnecting…",
+                "Checking the connection. You can still use your local library.",
+            ));
+        } else if self.offline_mode {
             env_warnings.push(Notification::warn(
                 "Offline mode",
                 "Connected features are paused — click RECONNECT to go online.",

@@ -112,11 +112,24 @@ pub fn clear_previous_token_files(exe_dir: &Path) {
     }
 }
 
+/// How long the token request may still appear after the started exe ended with an error: it may be a
+/// launcher whose game keeps running, or the file was written right before the exit.
+const EXIT_GRACE: Duration = Duration::from_secs(15);
+
 /// Launches `exe` once (from its own directory) and waits up to `timeout` for the magicfiles to
 /// write `token_req.txt` beside it, returning that file's text. Any stale `token_req.txt` is
 /// removed first so only a freshly generated request is captured. The game is left running (the
 /// user closes it); on timeout the launched process is killed.
 pub fn run_and_capture_token_request(exe: &Path, timeout: Duration) -> Result<String, UbisoftError> {
+    run_and_capture_token_request_with_command(exe, Command::new(exe), timeout)
+}
+
+/// Use the same runtime and game prefix as a normal library launch.
+pub fn run_and_capture_token_request_with_command(
+    exe: &Path,
+    mut command: Command,
+    timeout: Duration,
+) -> Result<String, UbisoftError> {
     if !exe.is_file() {
         return Err(UbisoftError::ExeMissing);
     }
@@ -124,18 +137,29 @@ pub fn run_and_capture_token_request(exe: &Path, timeout: Duration) -> Result<St
     let request_path = dir.join(TOKEN_REQUEST_FILE);
     let _ = fs::remove_file(&request_path);
 
-    let mut child = Command::new(exe)
-        .current_dir(&dir)
-        .spawn()
-        .map_err(UbisoftError::Launch)?;
+    let mut child = command.current_dir(&dir).spawn().map_err(UbisoftError::Launch)?;
 
-    let deadline = Instant::now() + timeout;
+    let mut deadline = Instant::now() + timeout;
+    let mut failed = None;
     loop {
         if let Some(content) = read_stable_token_request(&request_path)? {
             return Ok(content);
         }
+        if failed.is_none()
+            && let Some(status) = child.try_wait().map_err(UbisoftError::Launch)?
+            && !status.success()
+        {
+            failed = Some(status);
+            deadline = deadline.min(Instant::now() + EXIT_GRACE);
+        }
         if Instant::now() >= deadline {
+            if let Some(status) = failed {
+                return Err(UbisoftError::Launch(std::io::Error::other(format!(
+                    "Game exited with {status}"
+                ))));
+            }
             let _ = child.kill();
+            let _ = child.wait();
             return Err(UbisoftError::TokenRequestTimeout);
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -180,6 +204,17 @@ pub fn token_directory(exe: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn first_launch_reports_a_failing_runtime_without_waiting_for_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("Game.exe");
+        fs::write(&exe, []).unwrap();
+        let command = crate::game_launch::game_command(&exe, 42, "/bin/false", dir.path()).unwrap();
+        let result = run_and_capture_token_request_with_command(&exe, command, Duration::from_secs(3));
+        assert!(matches!(result, Err(UbisoftError::Launch(_))));
+    }
 
     fn zip_with(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut buffer = Vec::new();

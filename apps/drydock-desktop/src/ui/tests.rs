@@ -379,6 +379,7 @@ fn both_store_views_open_the_same_game_details() {
         install_fonts(&context);
         // No resolver workers or network are needed to test the real rendered click targets.
         let headers = HeaderResolver {
+            cache_directory: PathBuf::new(),
             online: Arc::new(AtomicBool::new(true)),
             slots: Arc::new(Mutex::new(HashMap::from([(
                 730,
@@ -637,6 +638,7 @@ fn idle_ui_schedules_no_periodic_repaint_when_nothing_runs() {
 #[test]
 fn header_resolver_retries_failed_slot_only_after_ttl() {
     let headers = HeaderResolver {
+        cache_directory: PathBuf::new(),
         online: Arc::new(AtomicBool::new(true)),
         slots: Arc::new(Mutex::new(HashMap::from([(
             730,
@@ -653,6 +655,7 @@ fn header_resolver_retries_failed_slot_only_after_ttl() {
     drop(slots);
 
     let headers_fresh = HeaderResolver {
+        cache_directory: PathBuf::new(),
         online: Arc::new(AtomicBool::new(true)),
         slots: Arc::new(Mutex::new(HashMap::from([(
             731,
@@ -841,6 +844,12 @@ fn offline_actions_do_not_start_network_workers() {
         false,
     );
     app.open_app_offline();
+    app.add_own_unlock(None);
+    assert!(app.status.contains("RECONNECT"));
+    app.force_catalog_refresh();
+    assert!(app.status.contains("RECONNECT"));
+    assert!(app.catalog_limiter.check().is_ok());
+    assert!(app.denuvo_receiver.is_none());
     app.steam.root = Some(dir.path().to_owned());
     app.refresh_service_status();
     app.start_catalog_refresh(true);
@@ -869,7 +878,8 @@ fn failed_queue_save_keeps_order_and_does_not_start_or_report_success() {
         None,
         false,
     );
-    app.settings_read_only = true;
+    // A folder where the save writes its temporary file: every save fails.
+    fs::create_dir_all(app.paths.settings_file().with_extension("json.new")).unwrap();
     app.enqueue_download(42, "Game".into(), false, None);
     assert!(app.settings.download_queue.is_empty());
     assert!(app.download_job.is_none());
@@ -1026,17 +1036,21 @@ fn reconnect_failure_from_offline_restores_offline_mode_and_error() {
         false,
     );
     app.open_app_offline();
-    app.offline_mode = false;
-    app.status = "Reconnecting…".into();
     let (tx, rx) = mpsc::channel();
-    tx.send(Err("Could not reach the server".into())).expect("send");
     app.login_status_receiver = Some(rx);
+    app.reconnect_online();
+    assert!(app.offline_mode);
+    app.enqueue_download(730, "Game".into(), false, None);
+    assert!(app.download_job.is_none() && app.settings.download_queue.is_empty());
+    tx.send(Err("Could not reach the server".into())).expect("send");
 
     app.poll_login_status();
 
     assert!(app.offline_mode);
     assert!(app.status_error);
     assert!(app.status.contains("Could not reconnect"));
+    assert!(crate::image_cache::is_offline(&app.ctx));
+    assert!(!app.header_resolver.online.load(Ordering::Relaxed));
     assert_eq!(app.login_gate, LoginGate::Open);
     assert!(!app.online_work_started);
 }
@@ -1051,7 +1065,6 @@ fn reconnect_success_from_offline_without_session_opens_signin() {
         false,
     );
     app.open_app_offline();
-    app.offline_mode = false;
     let (tx, rx) = mpsc::channel();
     tx.send(Ok(Some(drydock_core::proxy::LoginStatus {
         available: true,
@@ -1060,9 +1073,519 @@ fn reconnect_success_from_offline_without_session_opens_signin() {
     })))
     .expect("send");
     app.login_status_receiver = Some(rx);
+    app.reconnect_online();
 
     app.poll_login_status();
 
     assert_eq!(app.login_gate, LoginGate::SignIn);
+    assert!(!app.offline_mode);
     assert!(!app.online_work_started);
+}
+
+fn isolated_app() -> (tempfile::TempDir, DrydockApp) {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    install_style(&ctx);
+    let mut app = DrydockApp::from_paths(ctx.clone(), PortablePaths::at(dir.path()), None, false);
+    app.steam.root = None;
+    app.manifests.clear();
+    app.settings = Settings::default();
+    (dir, app)
+}
+
+fn rendered_labels(ctx: &egui::Context, mut render: impl FnMut(&mut egui::Ui)) -> String {
+    fn append(texts: &mut Vec<String>, shape: &egui::Shape) {
+        match shape {
+            egui::Shape::Text(t) => texts.push(t.galley.text().to_owned()),
+            egui::Shape::Vec(items) => {
+                for item in items {
+                    append(texts, item)
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut texts = vec![];
+    let result = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1200., 1000.),
+            )),
+            ..Default::default()
+        },
+        |ui| render(ui),
+    );
+    for shape in &result.shapes {
+        append(&mut texts, &shape.shape);
+    }
+    result.drop_without_applying_deltas();
+    texts.join(" / ")
+}
+
+#[test]
+fn offline_watch_with_cached_info() {
+    let (_dir, mut app) = isolated_app();
+    let cache = app.paths.cache_dir().join("denuvo-appids.json");
+    save_denuvo_appids(&cache, &[42]).unwrap();
+
+    app.open_app_offline();
+    app.store_tab = StoreTab::DenuvoWatch;
+    let ctx = app.ctx.clone();
+    let txt = rendered_labels(&ctx, |ui| app.home_page(ui));
+    assert!(app.denuvo_receiver.is_none());
+    assert!(txt.contains("saved Denuvo list"), "{txt}");
+    assert_eq!(app.needs_activation(42), Some(true));
+}
+
+fn install_two_copies(app: &mut DrydockApp, dir: &Path) {
+    let steam = SteamManifest {
+        app_id: 730,
+        name: "Review".into(),
+        install_dir_name: "SteamCopy".into(),
+        library_path: dir.join("steam"),
+        manifest_path: dir.join("appmanifest_730.acf"),
+        state_flags: 4,
+        bytes_to_download: 0,
+        bytes_downloaded: 0,
+        bytes_to_stage: 0,
+        bytes_staged: 0,
+        size_on_disk: None,
+    };
+    fs::create_dir_all(steam.install_dir()).unwrap();
+    app.manifests.push(steam);
+    let reg = dir.join("RegisteredCopy");
+    fs::create_dir_all(&reg).unwrap();
+    app.settings.installed_games.insert(
+        730,
+        drydock_core::InstalledGame {
+            name: "Review".into(),
+            install_dir: reg.display().to_string(),
+            ..Default::default()
+        },
+    );
+}
+
+#[test]
+fn details_should_show_actual_target() {
+    let (dir, mut app) = isolated_app();
+    install_two_copies(&mut app, dir.path());
+    app.open_app_offline();
+    app.open_details(730);
+    app.offline_mode = false; // same fallback on store timeout
+    let ctx = app.ctx.clone();
+    let txt = rendered_labels(&ctx, |ui| app.details_page(ui));
+    let target = crate::downloads::installed_directory(&app.settings, &app.manifests, 730).unwrap();
+    assert!(
+        txt.contains(&target.display().to_string()),
+        "actual target: {} / visible: {txt}",
+        target.display()
+    );
+    app.store_details = Some(SteamStoreDetails {
+        app_id: 730,
+        name: "Game".into(),
+        ..Default::default()
+    });
+    let loaded = rendered_labels(&ctx, |ui| app.details_page(ui));
+    assert!(loaded.contains(&target.display().to_string()), "{loaded}");
+}
+
+#[test]
+fn offline_watch_without_cache_explains_how_to_load_it() {
+    let (_dir, mut app) = isolated_app();
+    app.open_app_offline();
+    let ctx = app.ctx.clone();
+    let labels = rendered_labels(&ctx, |ui| {
+        app.store_denuvo_watch(ui);
+    });
+    assert!(labels.contains("Reconnect"));
+    assert!(!labels.contains("Loading"));
+}
+
+#[test]
+fn missing_repair_target_waits_for_confirmation_and_rechecks_the_path() {
+    let (dir, mut app) = isolated_app();
+    install_two_copies(&mut app, dir.path());
+    app.manifests.clear();
+    let target = dir.path().join("RegisteredCopy");
+    fs::remove_dir(&target).unwrap();
+    app.enqueue_download(730, "Game".into(), false, None);
+    assert!(app.download_paused && app.download_job.is_none());
+    assert_eq!(
+        app.pending_confirm.take(),
+        Some(ConfirmAction::RecreateDownloadFolder(730, target.clone()))
+    );
+    assert!(!target.exists());
+    app.settings.installed_games.remove(&730);
+    app.start_front_download_checked(Some((730, &target)));
+    assert!(app.download_paused && app.download_job.is_none());
+    assert!(app.status_error && !target.exists());
+}
+
+#[test]
+fn queued_repair_pauses_if_its_saved_target_changes() {
+    let (dir, mut app) = isolated_app();
+    install_two_copies(&mut app, dir.path());
+    app.download_paused = true;
+    app.enqueue_download(730, "Game".into(), false, None);
+    let saved = Settings::load(&app.paths.settings_file()).unwrap();
+    assert_eq!(
+        saved.download_queue[0].install_dir,
+        Some(dir.path().join("RegisteredCopy"))
+    );
+    app.settings.installed_games.remove(&730);
+    app.download_paused = false;
+    app.start_front_download();
+    assert!(app.download_job.is_none());
+    assert!(app.download_paused && app.status_error);
+    assert!(app.status.contains("RegisteredCopy"));
+}
+
+#[test]
+fn forgetting_an_install_cancels_only_its_pending_fix_after_saving() {
+    let (dir, mut app) = isolated_app();
+    install_two_copies(&mut app, dir.path());
+    app.pending_fixes
+        .push_back((730, dir.path().join("RegisteredCopy")));
+    app.pending_fixes.push_back((42, dir.path().join("Another")));
+    app.settings_read_only = true;
+    app.forget_registered_game(730);
+    assert_eq!(app.pending_fixes.len(), 2);
+    assert!(app.settings.installed_games.contains_key(&730));
+    app.settings_read_only = false;
+    app.forget_registered_game(730);
+    assert!(!app.settings.installed_games.contains_key(&730));
+    assert_eq!(app.pending_fixes.len(), 1);
+    assert_eq!(app.pending_fixes[0].0, 42);
+}
+
+#[test]
+fn stale_pending_fix_cannot_switch_to_another_copy() {
+    let (dir, mut app) = isolated_app();
+    install_two_copies(&mut app, dir.path());
+    app.settings.installed_games.get_mut(&730).unwrap().cracked = true;
+    app.pending_fixes.push_back((730, app.manifests[0].install_dir()));
+    app.fixes_loaded = true;
+    app.apply_pending_fix();
+    assert!(app.status_error && app.status.contains("changed"));
+    assert!(app.pending_fixes.is_empty() && app.background_action.is_none());
+}
+
+#[test]
+fn dropped_reconnect_keeps_the_current_page_and_offline_artwork() {
+    let (_dir, mut app) = isolated_app();
+    app.open_app_offline();
+    app.page = Page::Downloads;
+    let (tx, rx) = mpsc::channel();
+    app.login_status_receiver = Some(rx);
+    app.reconnect_online();
+    drop(tx);
+    app.poll_login_status();
+    assert!(app.offline_mode && app.status_error);
+    assert_eq!(app.page, Page::Downloads);
+    assert!(crate::image_cache::is_offline(&app.ctx));
+    assert!(!app.header_resolver.online.load(Ordering::Relaxed));
+}
+
+#[test]
+fn cancel_then_switch_should_drop_only_cancelled_entry() {
+    let (_dir, mut app) = isolated_app();
+    app.settings.download_queue = [1, 2]
+        .into_iter()
+        .map(|app_id| QueuedDownload {
+            app_id,
+            name: format!("Game{app_id}"),
+            ..Default::default()
+        })
+        .collect();
+    app.persist_settings().unwrap();
+    let (tx, receiver) = mpsc::channel();
+    app.download_job = Some(DownloadJob {
+        install_root: None,
+        verified: None,
+        app_id: 1,
+        name: "Game1".into(),
+        kind: DownloadKind::Download,
+        cracked: false,
+        source: None,
+        cancel: Arc::new(AtomicBool::new(false)),
+        state: Arc::new(AtomicU8::new(crate::downloads::JOB_RUNNING)),
+        receiver,
+        progress: None,
+        preparing: None,
+        started: Instant::now(),
+        speed_bps: 0.,
+        peak_bps: 0.,
+        disk_bps: 0.,
+        peak_disk_bps: 0.,
+        sample: None,
+        completion_rate: Default::default(),
+        finished: None,
+    });
+    app.cancel_current_download();
+    app.activate_download(2);
+    app.activate_download(1); // The pending cancel must not be reversible through START NOW.
+    assert_eq!(app.settings.download_queue[0].app_id, 2);
+    tx.send(DownloadUpdate::Finished(Err("cancelled".into())))
+        .unwrap();
+    app.offline_mode = true; // Suppress a real worker for the new front.
+    app.poll_download();
+    let saved = Settings::load(&app.paths.settings_file()).unwrap();
+    let ids: Vec<_> = saved.download_queue.iter().map(|q| q.app_id).collect();
+    assert_eq!(
+        ids,
+        vec![2],
+        "active job after cancel 1 and start 2: {:?}",
+        app.download_job.as_ref().map(|job| job.app_id)
+    );
+}
+
+#[test]
+fn offline_header_lookup_uses_saved_urls_without_queuing_a_request() {
+    let (_dir, mut app) = isolated_app();
+    let headers = app.paths.cache_dir().join("store-details/headers-v2");
+    fs::create_dir_all(&headers).unwrap();
+    let url = "https://cdn.example.invalid/hashed/header.jpg";
+    fs::write(headers.join("42.txt"), url).unwrap();
+    app.open_app_offline();
+    assert_eq!(app.header_resolver.get(42).as_deref(), Some(url));
+    assert_eq!(app.header_resolver.get(43), None);
+    assert!(app.header_resolver.queue.0.lock().unwrap().is_empty());
+    app.set_artwork_online(true);
+    assert!(app.header_resolver.get(42).is_none());
+}
+
+#[test]
+fn offline_paint_second_cached_image() {
+    let (dir, mut app) = isolated_app();
+    let ctx = app.ctx.clone();
+    egui_extras::install_image_loaders(&ctx);
+    let bytes = Arc::new(crate::image_cache::DiskImageCache::new(dir.path()));
+    ctx.add_bytes_loader(bytes.clone());
+    ctx.add_texture_loader(app.image_textures.clone());
+    app.open_app_offline();
+    let urls = steam_artwork_urls(730);
+    let path = bytes.path_for(&urls[0]);
+    image::RgbImage::new(10, 10)
+        .save_with_format(path, image::ImageFormat::Jpeg)
+        .unwrap();
+    let draw = |uris: &[&str]| {
+        rendered_labels(&ctx, |ui| {
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(170., 90.));
+            paint_remote_image_cover_multi(ui, rect, uris, egui::CornerRadius::same(3));
+        });
+        egui::load::BytesLoader::byte_size(&*bytes)
+    };
+    let mixed = draw(&[&urls[1], &urls[0]]);
+    let direct = draw(&[&urls[0]]);
+    assert!(direct > 0);
+    assert_eq!(mixed, direct, "no hero cached, header is cached");
+}
+#[test]
+fn missing_executable_reports_the_link_and_relink_option() {
+    let (dir, mut app) = isolated_app();
+    app.settings
+        .launch_paths
+        .insert(42, dir.path().join("missing.exe").display().to_string());
+    app.launch_library_game(42);
+    assert!(app.status_error && app.status.contains("missing.exe") && app.status.contains("RELINK .EXE"));
+    assert_eq!(app.pending_confirm, Some(ConfirmAction::RelinkExecutable(42)));
+    assert!(app.launch_results.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn immediate_wine_failure_reaches_the_library() {
+    let (dir, mut app) = isolated_app();
+    let exe = dir.path().join("Game.exe");
+    fs::write(&exe, []).unwrap();
+    app.settings.launch_paths.insert(42, exe.display().to_string());
+    app.settings.wine_executable = "/bin/false".to_string();
+    app.launch_library_game(42);
+    assert!(!app.status_error);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !app.launch_results.is_empty() && Instant::now() < deadline {
+        app.poll_game_launches();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(app.status_error && app.status.contains("Wine") && app.status.contains("Game.exe"));
+}
+
+#[test]
+fn changing_the_activation_path_clears_the_previous_codes() {
+    let (dir, mut app) = isolated_app();
+    install_two_copies(&mut app, dir.path());
+    app.select_activation_game(730);
+    app.activation_root = Some(PathBuf::from(&app.activation_path));
+    app.activation_request_code = "REQUEST2".into();
+    app.response_code[0] = "A".into();
+    app.activation_path = app.manifests[0].install_dir().display().to_string();
+    let ctx = app.ctx.clone();
+    let labels = rendered_labels(&ctx, |ui| app.activation_page(ui));
+    assert!(!labels.contains("REQUEST2"));
+    assert!(app.activation_root.is_none() && app.activation_request_code.is_empty());
+    assert!(app.response_code.concat().is_empty());
+}
+
+#[test]
+fn both_providers_reject_a_changed_folder_even_before_the_next_frame() {
+    let (dir, mut app) = isolated_app();
+    install_two_copies(&mut app, dir.path());
+    for provider in [ActivationProvider::Steam, ActivationProvider::Ubisoft] {
+        app.activation_provider = provider;
+        app.select_activation_game(730);
+        app.activation_root = Some(PathBuf::from(&app.activation_path));
+        app.ubisoft_exe_dir = app.activation_root.clone();
+        app.ubisoft_activation_code = "OLD".into();
+        app.activation_path = app.manifests[0].install_dir().display().to_string();
+        if provider == ActivationProvider::Steam {
+            app.verify_activation_response(730);
+        } else {
+            app.verify_ubisoft_response(730);
+        }
+        assert!(app.status_error && app.activation_verify_receiver.is_none());
+        assert!(app.activation_root.is_none() && app.ubisoft_exe_dir.is_none());
+        assert!(app.ubisoft_activation_code.is_empty());
+    }
+}
+
+#[test]
+fn a_registered_folder_that_is_gone_gives_way_to_the_steam_copy() {
+    let (dir, mut app) = isolated_app();
+    install_two_copies(&mut app, dir.path());
+    let target =
+        |app: &DrydockApp| crate::downloads::installed_directory(&app.settings, &app.manifests, 730).unwrap();
+    assert_eq!(target(&app), dir.path().join("RegisteredCopy"));
+    fs::remove_dir(dir.path().join("RegisteredCopy")).unwrap();
+    assert_eq!(target(&app), app.manifests[0].install_dir());
+}
+
+#[test]
+fn the_silent_service_check_leaves_the_uninstall_lock_up() {
+    let (_dir, mut app) = isolated_app();
+    let (_uninstall, receiver) = mpsc::channel();
+    app.uninstall_receiver = Some(receiver);
+    app.busy_label = Some("Uninstalling…".into());
+    let (tx, receiver) = mpsc::channel();
+    tx.send(Err("offline".into())).unwrap();
+    app.service_receiver = Some(receiver);
+    app.poll_service_action();
+    assert!(app.busy_label.is_some());
+    app.enqueue_download(42, "Game".into(), false, None);
+    assert!(app.settings.download_queue.is_empty() && app.status_error);
+}
+
+#[test]
+fn a_scan_that_started_before_a_change_is_not_applied() {
+    let (_dir, mut app) = isolated_app();
+    let (tx, receiver) = mpsc::channel();
+    app.dynamic_refresh_receiver = Some(receiver);
+    app.refresh_plugin_luas();
+    tx.send(DynamicStateSnapshot {
+        cloud_dll_status: None,
+        cloud_provider: None,
+        plugin_luas: [42].into_iter().collect(),
+        manifests: Some(vec![]),
+        steam_running: false,
+    })
+    .unwrap();
+    app.poll_dynamic_refresh();
+    assert!(!app.plugin_luas.contains(&42));
+    assert!(app.dynamic_refresh_receiver.is_some(), "it scans again");
+}
+
+#[test]
+fn the_queue_works_in_memory_while_saving_is_disabled() {
+    let (_dir, mut app) = isolated_app();
+    app.settings_read_only = true;
+    app.download_paused = true;
+    app.enqueue_download(42, "Game".into(), false, None);
+    assert_eq!(app.settings.download_queue.len(), 1);
+    assert!(app.remove_current_download());
+    assert!(app.settings.download_queue.is_empty());
+}
+
+/// A running verify of game 9 with games 1 and 2 queued.
+fn verify_with_queue(app: &mut DrydockApp) -> mpsc::Sender<DownloadUpdate> {
+    app.settings.download_queue = [1, 2]
+        .into_iter()
+        .map(|app_id| QueuedDownload {
+            app_id,
+            name: format!("Game{app_id}"),
+            ..Default::default()
+        })
+        .collect();
+    let (tx, receiver) = mpsc::channel();
+    app.download_job = Some(DownloadJob {
+        install_root: None,
+        verified: None,
+        app_id: 9,
+        name: "Verified".into(),
+        kind: DownloadKind::Verify,
+        cracked: false,
+        source: None,
+        cancel: Arc::new(AtomicBool::new(false)),
+        state: Arc::new(AtomicU8::new(crate::downloads::JOB_RUNNING)),
+        receiver,
+        progress: None,
+        preparing: None,
+        started: Instant::now(),
+        speed_bps: 0.,
+        peak_bps: 0.,
+        disk_bps: 0.,
+        peak_disk_bps: 0.,
+        sample: None,
+        completion_rate: Default::default(),
+        finished: None,
+    });
+    tx
+}
+
+#[test]
+fn start_now_during_a_verify_stops_it_and_does_not_stay_switching() {
+    for app_id in [1, 2] {
+        let (_dir, mut app) = isolated_app();
+        let tx = verify_with_queue(&mut app);
+        app.download_paused = true;
+        app.activate_download(app_id);
+        assert!(app.download_job.as_ref().unwrap().cancel.load(Ordering::Relaxed));
+        assert!(app.download_switch_pending);
+        assert_eq!(app.settings.download_queue[0].app_id, app_id);
+        tx.send(DownloadUpdate::Finished(Err("cancelled".into())))
+            .unwrap();
+        app.offline_mode = true; // Suppress a real worker for the front.
+        app.poll_download();
+        assert!(!app.download_switch_pending && !app.download_paused);
+    }
+}
+
+#[test]
+fn the_front_entry_can_be_removed_while_a_verify_is_shown() {
+    let (_dir, mut app) = isolated_app();
+    let _tx = verify_with_queue(&mut app);
+    app.download_paused = true;
+    app.remove_queued_download(1);
+    assert_eq!(app.settings.download_queue.len(), 1);
+    assert!(app.download_paused);
+    app.remove_queued_download(2);
+    assert!(app.settings.download_queue.is_empty() && !app.download_paused);
+    assert_eq!(app.download_job.as_ref().unwrap().app_id, 9);
+}
+
+#[test]
+fn a_blocked_account_is_signed_out_and_told_so() {
+    let (_dir, mut app) = isolated_app();
+    app.login_gate = LoginGate::Open;
+    // A check already in flight keeps this test from starting a real one.
+    let (_tx, receiver) = mpsc::channel();
+    app.login_status_receiver = Some(receiver);
+    app.drop_banned_session();
+    assert!(app.discord_session.is_none());
+    assert_eq!(app.login_gate, LoginGate::Checking);
+    assert!(
+        app.login_error
+            .as_deref()
+            .is_some_and(|error| error.contains("blocked"))
+    );
 }

@@ -132,6 +132,8 @@ impl DrydockApp {
 
         let state = self.details_state(&manifest);
         let app_id = self.details_app_id;
+        let target =
+            app_id.and_then(|id| crate::downloads::installed_directory(&self.settings, &self.manifests, id));
         let fix = app_id.and_then(|id| self.details_fix_panel(id));
         let repack = self.details_repack_panel(app_id);
 
@@ -154,19 +156,17 @@ impl DrydockApp {
                         retry_clicked = true;
                     }
                 });
-                if let Some(app) = &manifest {
-                    ui.label(RichText::new(format!("APP {}", app.app_id)).color(ACCENT));
-                    ui.label(RichText::new(app.install_dir().display().to_string()).color(MUTED));
-                } else if let Some(id) = app_id {
-                    ui.label(RichText::new(format!("APP {id}")).color(ACCENT));
-                    ui.label(RichText::new("Not installed through Steam").color(MUTED));
-                }
                 if let Some(id) = app_id {
+                    ui.label(RichText::new(format!("APP {id}")).color(ACCENT));
+                    if let Some(folder) = target.as_deref() {
+                        install_target_label(ui, folder);
+                    } else {
+                        ui.label(RichText::new("Not installed").color(MUTED));
+                    }
                     let activation_required = self.needs_activation(id) == Some(true);
                     let depot = DepotButtons {
                         downloadable: is_real_game(id, &fallback_name),
-                        installed: crate::downloads::installed_directory(&self.settings, &self.manifests, id)
-                            .is_some(),
+                        installed: target.is_some(),
                         busy: self
                             .download_job
                             .as_ref()
@@ -215,8 +215,9 @@ impl DrydockApp {
                 if retry_clicked {
                     if self.offline_mode {
                         self.reconnect_online();
+                    } else {
+                        self.open_details(id);
                     }
-                    self.open_details(id);
                 } else {
                     self.perform_details_action(id, &fallback_name, action);
                 }
@@ -224,6 +225,9 @@ impl DrydockApp {
             return;
         };
 
+        if self.offline_mode {
+            ui.label(RichText::new("Offline — showing saved store details").color(MUTED));
+        }
         // Centre the details in a comfortable max-width column: symmetric margins on wide
         // screens read as intentional, and text lines stay readable instead of stretching
         // edge to edge.
@@ -238,8 +242,7 @@ impl DrydockApp {
             // Depot availability isn't cheaply probeable, so offer Download for any real game and
             // report "no depot data" at download time if the package turns out to be missing.
             downloadable: is_real_game(details.app_id, &details.name),
-            installed: crate::downloads::installed_directory(&self.settings, &self.manifests, details.app_id)
-                .is_some(),
+            installed: target.is_some(),
             busy: self
                 .download_job
                 .as_ref()
@@ -263,6 +266,7 @@ impl DrydockApp {
                 repack: repack.as_ref(),
             },
             depot,
+            target.as_deref(),
         );
         self.screenshot_index = new_shot;
         let name = details.name.clone();

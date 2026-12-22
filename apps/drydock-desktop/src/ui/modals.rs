@@ -635,6 +635,25 @@ impl DrydockApp {
                                     {
                                         self.open_app_offline();
                                     }
+                                    if AppUpdater::can_self_update() {
+                                        ui.add_space(8.0);
+                                        let label = if self.pending_update.is_some() {
+                                            "VIEW UPDATE"
+                                        } else {
+                                            "CHECK FOR UPDATES"
+                                        };
+                                        if ui.add_enabled(
+                                            self.update_receiver.is_none(),
+                                            ghost_button(label).min_size(Vec2::new(240.0, 34.0)),
+                                        ).on_hover_text("Check GitHub for updates without connecting to the server").clicked() {
+                                            self.gate_update_requested = true;
+                                            self.start_manual_update_check();
+                                        }
+                                        if self.gate_update_requested {
+                                            let color = if self.status_error { DANGER } else { MUTED };
+                                            ui.label(RichText::new(&self.status).size(11.5).color(color));
+                                        }
+                                    }
                                 }
                                 LoginGate::SignIn | LoginGate::Open => {
                                     ui.label(
@@ -975,10 +994,20 @@ impl DrydockApp {
     }
 
     pub(in crate::ui) fn confirm_action_window(&mut self, context: &egui::Context) {
-        let Some(action) = self.pending_confirm else {
+        let Some(action) = self.pending_confirm.as_ref() else {
             return;
         };
         let (title, body, confirm_label) = match action {
+            ConfirmAction::RelinkExecutable(_) => (
+                "Game executable missing",
+                "The saved file could not be found. Select the game's current executable?",
+                "RELINK .EXE",
+            ),
+            ConfirmAction::RecreateDownloadFolder(..) => (
+                "Game folder missing",
+                "Create the saved folder again and download the game there? Cancel to keep the download paused.",
+                "CREATE AND DOWNLOAD",
+            ),
             ConfirmAction::ClearCache => (
                 "Clear local cache?",
                 "This deletes cached game lists, Denuvo data, and store artwork. Settings and activations are kept.",
@@ -1011,6 +1040,20 @@ impl DrydockApp {
                 ui.label(RichText::new(title).font(strong_font(18.0)).color(TEXT));
                 ui.add_space(8.0);
                 ui.add(egui::Label::new(RichText::new(body).size(12.0).color(MUTED)).wrap());
+                match action {
+                    ConfirmAction::RelinkExecutable(id) => {
+                        if let Some(path) = self.settings.launch_paths.get(id) {
+                            ui.add(egui::Label::new(path).wrap());
+                        }
+                    }
+                    ConfirmAction::RecreateDownloadFolder(id, path) => {
+                        ui.add(
+                            egui::Label::new(format!("{}\n{}", self.app_display_name(*id), path.display()))
+                                .wrap(),
+                        );
+                    }
+                    _ => {}
+                }
                 ui.add_space(16.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add(primary_button(confirm_label)).clicked() {
@@ -1023,8 +1066,12 @@ impl DrydockApp {
                 });
             });
         if confirmed {
-            self.pending_confirm = None;
+            let action = self.pending_confirm.take().expect("displayed a confirmation");
             match action {
+                ConfirmAction::RelinkExecutable(id) => self.set_library_launch_path(id),
+                ConfirmAction::RecreateDownloadFolder(id, path) => {
+                    self.start_front_download_checked(Some((id, &path)));
+                }
                 ConfirmAction::ClearCache => self.clear_drydock_cache(),
                 ConfirmAction::DiscardBrokenSettings => self.discard_broken_settings(),
                 ConfirmAction::UninstallSteamService => self.uninstall_steam_service(),

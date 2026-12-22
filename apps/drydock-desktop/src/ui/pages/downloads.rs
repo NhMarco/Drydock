@@ -11,6 +11,13 @@ impl DrydockApp {
             .is_some_and(|job| job.finished.is_none())
     }
 
+    /// Whether the running job, if any, is the download at the front of the queue and not a verify.
+    fn download_job_is_download(&self) -> bool {
+        self.download_job
+            .as_ref()
+            .is_some_and(|job| job.finished.is_none() && job.kind == DownloadKind::Download)
+    }
+
     /// Spawns the background thread for one depot job and makes it the active `download_job`. Callers
     /// (queue start / verify) guarantee nothing else is running. `root` names the folder to use when it
     /// is already known; otherwise the game's known install is used, or a new folder is chosen.
@@ -108,7 +115,9 @@ impl DrydockApp {
         switching_status: &str,
         previous: Vec<QueuedDownload>,
     ) -> bool {
-        if effect != QueueEffect::Unchanged && self.persist_settings().is_err() {
+        // With saving disabled for an unreadable settings file the queue lives in memory only, so that
+        // downloads keep working; a real write failure takes the change back.
+        if effect != QueueEffect::Unchanged && self.persist_settings().is_err() && !self.settings_read_only {
             self.settings.download_queue = previous;
             return false;
         }
@@ -140,13 +149,25 @@ impl DrydockApp {
         if !self.require_online() {
             return;
         }
+        if self.uninstall_receiver.is_some() {
+            self.status = "Wait for the uninstall to finish before starting a download.".into();
+            self.status_error = true;
+            return;
+        }
+        if self.cancelling_download(app_id) {
+            self.status = "Wait for this download to finish cancelling before adding it again.".into();
+            self.status_error = true;
+            return;
+        }
         let busy = self.download_running() || self.download_paused;
+        let install_dir = crate::downloads::installed_directory(&self.settings, &self.manifests, app_id);
         let previous = self.settings.download_queue.clone();
         let effect = download_queue::enqueue(
             &mut self.settings.download_queue,
             QueuedDownload {
                 app_id,
                 name: name.clone(),
+                install_dir,
                 cracked,
                 source: source.map_or_else(String::new, |source| source.key().to_owned()),
             },
@@ -171,6 +192,10 @@ impl DrydockApp {
     /// Starts (or resumes) the download at the front of the queue. The depot engine skips chunks that
     /// already verify on disk, so this resumes an interrupted download where it left off.
     pub(in crate::ui) fn start_front_download(&mut self) {
+        self.start_front_download_checked(None);
+    }
+
+    pub(in crate::ui) fn start_front_download_checked(&mut self, confirmed: Option<(u32, &Path)>) {
         if self.offline_mode {
             return;
         }
@@ -180,6 +205,41 @@ impl DrydockApp {
         let Some(front) = self.settings.download_queue.first().cloned() else {
             return;
         };
+        let current = crate::downloads::installed_directory(&self.settings, &self.manifests, front.app_id);
+        if let Some((id, approved_path)) = confirmed
+            && (front.app_id != id || current.as_deref() != Some(approved_path))
+        {
+            self.pause_for_folder("The download target has changed. Check the queue before resuming.".into());
+            return;
+        }
+        if let Some(expected) = &front.install_dir
+            && current.as_ref() != Some(expected)
+        {
+            self.pause_for_folder(format!(
+                "The installation of {} changed. Remove this queued download and select the game again. Expected folder: {}",
+                front.name, expected.display()
+            ));
+            return;
+        }
+        if let Some(path) = &current
+            && !path.is_dir()
+        {
+            if !matches!(path.try_exists(), Ok(false)) || path.as_os_str().is_empty() {
+                self.pause_for_folder(format!("Cannot access the game folder: {}", path.display()));
+                return;
+            }
+            if confirmed.is_none() {
+                self.pause_for_folder(format!(
+                    "Folder missing: {}. Resume to create it again or remove the download.",
+                    path.display()
+                ));
+                if self.pending_confirm.is_none() {
+                    self.pending_confirm =
+                        Some(ConfirmAction::RecreateDownloadFolder(front.app_id, path.clone()));
+                }
+                return;
+            }
+        }
         self.download_paused = false;
         self.download_error = None;
         self.spawn_job(
@@ -188,7 +248,7 @@ impl DrydockApp {
             DownloadKind::Download,
             front.cracked,
             DepotSource::from_key(&front.source),
-            None,
+            current,
         );
         self.status = if front.cracked {
             format!("Downloading the cracked version of {}…", front.name)
@@ -196,6 +256,13 @@ impl DrydockApp {
             format!("Downloading {}…", front.name)
         };
         self.status_error = false;
+    }
+
+    fn pause_for_folder(&mut self, message: String) {
+        self.download_paused = true;
+        self.download_error = Some(message.clone());
+        self.status = message;
+        self.status_error = true;
     }
 
     /// Runs a one-off verify (not queued/persisted) when nothing is downloading.
@@ -220,11 +287,11 @@ impl DrydockApp {
 
     /// Cancels the currently running download and removes it from the queue once it stops.
     pub(in crate::ui) fn cancel_current_download(&mut self) {
-        let Some(cancel) = self
+        let Some((app_id, cancel)) = self
             .download_job
             .as_ref()
             .filter(|job| job.kind == DownloadKind::Download && job.finished.is_none())
-            .map(|job| Arc::clone(&job.cancel))
+            .map(|job| (job.app_id, Arc::clone(&job.cancel)))
         else {
             return;
         };
@@ -234,14 +301,11 @@ impl DrydockApp {
         self.download_error = None;
         if self.abandon_preparing_job() {
             self.download_cancel_remove = false;
-            if !self.remove_current_download() {
-                return;
-            }
-            self.status = "Download cancelled.".into();
+            self.finish_cancelled_download(app_id);
         } else {
             self.status = "Cancelling the download…".into();
+            self.status_error = false;
         }
-        self.status_error = false;
     }
 
     /// Pauses the running download: the thread stops cleanly between chunks and the entry stays at the
@@ -297,6 +361,22 @@ impl DrydockApp {
         true
     }
 
+    fn cancelling_download(&self, app_id: u32) -> bool {
+        self.download_cancel_remove && self.download_job.as_ref().is_some_and(|job| job.app_id == app_id)
+    }
+
+    // START NOW can reorder the queue before the old worker acknowledges cancellation.
+    fn finish_cancelled_download(&mut self, app_id: u32) {
+        let previous = self.settings.download_queue.clone();
+        download_queue::remove_completed(&mut self.settings.download_queue, app_id);
+        self.status = "Download cancelled.".into();
+        self.status_error = false;
+        // Even if the user already removed the stopped job, the new front still needs starting.
+        if !self.apply_queue_effect(QueueEffect::StartFront, "Switching download…", previous) {
+            self.download_paused = true;
+        }
+    }
+
     /// Removes the current (paused) download from the queue and starts the next one, if any. Partial
     /// files are left on disk. Only meaningful when the front download is paused (no thread running).
     pub(in crate::ui) fn remove_current_download(&mut self) -> bool {
@@ -305,23 +385,47 @@ impl DrydockApp {
         self.apply_queue_effect(effect, "Switching download…", previous)
     }
 
-    /// Removes a queued (not-current) download by App ID.
+    /// Removes a download listed under UP NEXT by App ID. While a verify is shown that includes the
+    /// front entry, which goes without starting the next one.
     pub(in crate::ui) fn remove_queued_download(&mut self, app_id: u32) {
         let previous = self.settings.download_queue.clone();
-        let effect = download_queue::remove_queued(&mut self.settings.download_queue, app_id);
-        self.apply_queue_effect(effect, "Switching download…", previous);
+        let waiting_front =
+            !self.download_job_is_download() && previous.first().is_some_and(|front| front.app_id == app_id);
+        let effect = if waiting_front {
+            self.settings.download_queue.remove(0);
+            QueueEffect::PersistOnly
+        } else {
+            download_queue::remove_queued(&mut self.settings.download_queue, app_id)
+        };
+        if self.apply_queue_effect(effect, "Switching download…", previous) && waiting_front {
+            // Both belonged to the entry just removed; the pause stays for the ones behind it.
+            self.download_error = None;
+            self.download_paused &= !self.settings.download_queue.is_empty();
+        }
     }
 
     /// Makes a queued download the current one: moves it to the front and starts it. Whatever was
     /// downloading is stopped and stays in the queue right behind it (it resumes when it reaches the
     /// front again).
     pub(in crate::ui) fn activate_download(&mut self, app_id: u32) {
-        if !self.require_online() {
+        if !self.require_online() || self.cancelling_download(app_id) {
             return;
         }
         let previous = self.settings.download_queue.clone();
         let running = self.download_running();
-        let effect = download_queue::activate(&mut self.settings.download_queue, app_id, running);
+        let mut effect = download_queue::activate(&mut self.settings.download_queue, app_id, running);
+        // While a verify runs, the front entry is waiting rather than downloading, so it still has to
+        // be started.
+        if effect == QueueEffect::Unchanged
+            && !self.download_job_is_download()
+            && self
+                .settings
+                .download_queue
+                .first()
+                .is_some_and(|front| front.app_id == app_id)
+        {
+            effect = QueueEffect::SwitchToFront;
+        }
         self.apply_queue_effect(effect, "Switching download…", previous);
     }
 
@@ -471,8 +575,10 @@ impl DrydockApp {
                                 source.map_or("", DepotSource::key),
                             );
                             // The cracked build is only half of it: its fix goes on next, by itself.
+                            self.pending_fixes.retain(|(pending, _)| *pending != id);
                             if cracked && BRAND.features.denuvo_fix {
-                                self.pending_fix_apply = Some(id);
+                                self.pending_fixes.push_back((id, root.clone()));
+                                self.ctx.request_repaint();
                             }
                             if let Err(error) = self.write_settings() {
                                 // The registration stays in memory: reverting it would queue the finished
@@ -496,13 +602,8 @@ impl DrydockApp {
                     }
                     Err(message) => {
                         if cancel_remove {
-                            self.download_paused = false;
-                            self.download_error = None;
-                            if self.remove_current_download() {
-                                self.status = "Download cancelled.".into();
-                                self.status_error = false;
-                            } else {
-                                self.download_paused = true;
+                            if let Some((id, ..)) = finished_game {
+                                self.finish_cancelled_download(id);
                             }
                         } else if switching {
                             // Cancelled only to switch to a reordered front — the game stays queued at
@@ -528,6 +629,12 @@ impl DrydockApp {
                 });
                 if !for_activation {
                     self.refresh_dynamic_state();
+                }
+                // START NOW stopped this verify to make room for the download now at the front.
+                if std::mem::take(&mut self.download_switch_pending) {
+                    self.download_paused = false;
+                    self.download_error = None;
+                    self.start_front_download();
                 }
             }
         }
@@ -846,10 +953,12 @@ impl DrydockApp {
                         demote_clicked = true;
                     }
                 } else {
-                    if ui.add(ghost_button("REMOVE")).clicked() {
+                    if self.download_switch_pending {
+                        ui.add_enabled(false, ghost_button("SWITCHING…"));
+                    } else if ui.add(ghost_button("REMOVE")).clicked() {
                         remove_clicked = true;
                     }
-                    if ui.add(primary_button("RESUME")).clicked() {
+                    if !self.download_switch_pending && ui.add(primary_button("RESUME")).clicked() {
                         resume_clicked = true;
                     }
                     if let Some(message) = &error {
@@ -885,6 +994,10 @@ impl DrydockApp {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&item.name).size(12.5).color(TEXT));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if self.cancelling_download(item.app_id) {
+                                ui.label(RichText::new("CANCELLING…").color(MUTED));
+                                return;
+                            }
                             if ui.add(ghost_button("REMOVE")).clicked() {
                                 remove_queued = Some(item.app_id);
                             }

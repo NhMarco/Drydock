@@ -84,6 +84,9 @@ impl DrydockApp {
 
     /// Forces a game-list refresh from the Settings button, subject to the rate limiter.
     pub(in crate::ui) fn force_catalog_refresh(&mut self) {
+        if !self.require_online() {
+            return;
+        }
         if self.catalog_receiver.is_some() {
             self.status = "A game-list refresh is already running.".into();
             self.status_error = false;
@@ -123,6 +126,7 @@ impl DrydockApp {
     }
 
     pub(in crate::ui) fn refresh_steam(&mut self) {
+        self.outdate_running_scan();
         self.steam = discover_steam(path_if_present(&self.steam_directory_draft));
         self.conflicts = detect_conflicting_software(self.steam.root.as_deref());
         self.fix_status_cache.clear();
@@ -584,7 +588,15 @@ impl DrydockApp {
                 ui.add_space(10.0);
                 let refreshing = self.catalog_receiver.is_some();
                 if ui
-                    .add_enabled(!refreshing, primary_button("FORCE REFRESH GAME LIST"))
+                    .add_enabled(
+                        !refreshing && !self.offline_mode,
+                        primary_button("FORCE REFRESH GAME LIST"),
+                    )
+                    .on_disabled_hover_text(if self.offline_mode {
+                        "Reconnect to refresh the game list"
+                    } else {
+                        "Refresh in progress"
+                    })
                     .on_hover_text("Re-download the full game list (cached locally for 24 hours)")
                     .clicked()
                 {

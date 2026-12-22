@@ -162,6 +162,8 @@ pub(in crate::ui) enum HeaderSlot {
     Pending,
     /// The real `header_image` URL from Steam's `appdetails`.
     Resolved(String),
+    /// Disk-only lookup, including misses. Online requests ignore this entry.
+    Offline(Option<String>),
     /// `appdetails` had no usable header or failed transiently; retried after [`HEADER_RETRY_TTL`].
     Failed(Instant),
 }
@@ -192,6 +194,7 @@ pub(in crate::ui) const HEADER_RESOLVER_QUEUE_LIMIT: usize = 48;
 /// parallel, and never blocks the render thread, which only reads the cached result.
 #[derive(Clone)]
 pub(in crate::ui) struct HeaderResolver {
+    pub(in crate::ui) cache_directory: PathBuf,
     pub(in crate::ui) online: Arc<AtomicBool>,
     pub(in crate::ui) slots: Arc<Mutex<HashMap<u32, HeaderSlot>>>,
     pub(in crate::ui) queue: Arc<(Mutex<std::collections::VecDeque<u32>>, std::sync::Condvar)>,
@@ -247,7 +250,12 @@ impl HeaderResolver {
                 }
             });
         }
-        Self { slots, queue, online }
+        Self {
+            slots,
+            queue,
+            online,
+            cache_directory,
+        }
     }
 
     /// The resolved header URL if one is already known — never triggers a request. Returns `None`
@@ -256,7 +264,17 @@ impl HeaderResolver {
         let map = self.slots.lock().ok()?;
         match map.get(&app_id) {
             Some(HeaderSlot::Resolved(url)) => Some(url.clone()),
-            _ => None,
+            _ if self.online.load(Ordering::Relaxed) => None,
+            Some(HeaderSlot::Offline(url)) => url.clone(),
+            _ => {
+                drop(map);
+                let url = SteamStoreClient::cached_header(&self.cache_directory, app_id);
+                self.slots
+                    .lock()
+                    .ok()?
+                    .insert(app_id, HeaderSlot::Offline(url.clone()));
+                url
+            }
         }
     }
 
@@ -482,6 +500,10 @@ pub(in crate::ui) fn paint_remote_image_cover_multi_preview(
                 return false;
             }
             Ok(egui::load::TexturePoll::Pending { .. }) => {
+                // A disk miss stays pending while offline so it can be retried after reconnecting.
+                if !is_last && crate::image_cache::is_offline(ui.ctx()) {
+                    continue;
+                }
                 if let Some(preview) = preview.filter(|uri| uri.starts_with("https://")) {
                     paint_remote_image_cover_multi(ui, rect, &[preview], corner);
                 }

@@ -17,6 +17,15 @@ fn command_for(
     linux: bool,
 ) -> io::Result<Command> {
     let executable = std::path::absolute(executable)?;
+    let metadata = executable
+        .metadata()
+        .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", executable.display())))?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Not a game executable: {}", executable.display()),
+        ));
+    }
     let windows_exe = executable
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
@@ -44,9 +53,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_game_is_rejected_before_starting_wine_or_creating_a_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("Missing.exe");
+        let error = command_for(&exe, 42, "wine", dir.path(), true).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains("Missing.exe"));
+        assert!(!dir.path().join("42").exists());
+    }
+
+    #[test]
     fn linux_windows_launch_uses_wine_with_a_stable_game_prefix() {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("Game folder").join("Game.EXE");
+        std::fs::create_dir(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, []).unwrap();
         let runner = dir.path().join("Wine builds").join("wine");
         let prefixes = dir.path().join("prefixes");
         let command = command_for(&exe, 42, runner.to_str().unwrap(), &prefixes, true).unwrap();
@@ -69,6 +90,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for (name, linux) in [("native-game", true), ("Game.exe", false)] {
             let exe = dir.path().join(name);
+            std::fs::write(&exe, []).unwrap();
             let command = command_for(&exe, 42, "wine", dir.path(), linux).unwrap();
             assert_eq!(command.get_program(), exe.as_os_str());
             assert_eq!(command.get_args().count(), 0);
@@ -84,6 +106,7 @@ mod tests {
         let game_dir = dir.path().join("Game folder");
         std::fs::create_dir(&game_dir).unwrap();
         let exe = game_dir.join("Game.exe");
+        std::fs::write(&exe, []).unwrap();
         let runner = dir.path().join("test-wine");
         std::fs::write(
             &runner,

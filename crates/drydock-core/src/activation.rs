@@ -1178,12 +1178,20 @@ mod tests {
 
     #[test]
     fn archive_install_restores_originals_when_marker_cannot_be_written() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
         let game = tempfile::tempdir().unwrap();
         let staging = tempfile::tempdir().unwrap();
         fs::write(game.path().join("version.dll"), b"original proxy").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(game.path().join("version.dll"), fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(game.path().join("data.bin"), b"original data").unwrap();
         fs::create_dir_all(game.path().join(".Drydock/activation.json")).unwrap();
-        let payload = zip_with(&[("data.bin", b"new data"), ("new/file.bin", b"new file")]);
+        let payload = zip_with(&[
+            ("version.dll", b"new proxy"),
+            ("data.bin", b"new data"),
+            ("new/file.bin", b"new file"),
+        ]);
         assert!(
             install_activation_archive(
                 &payload,
@@ -1198,6 +1206,15 @@ mod tests {
         assert_eq!(
             fs::read(game.path().join("version.dll")).unwrap(),
             b"original proxy"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(game.path().join("version.dll"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
         );
         assert_eq!(fs::read(game.path().join("data.bin")).unwrap(), b"original data");
         assert!(!game.path().join("new").exists());

@@ -21,21 +21,25 @@ use std::{
     time::Instant,
 };
 
+/// Where a game is installed: the folder registered in the app, unless that folder is gone while
+/// Steam has the game somewhere else.
 pub(crate) fn installed_directory(
     settings: &drydock_core::Settings,
     manifests: &[drydock_core::SteamManifest],
     app_id: u32,
 ) -> Option<PathBuf> {
-    settings
+    let registered = settings
         .installed_games
         .get(&app_id)
-        .map(|game| PathBuf::from(&game.install_dir))
-        .or_else(|| {
-            manifests
-                .iter()
-                .find(|manifest| manifest.app_id == app_id)
-                .map(drydock_core::SteamManifest::install_dir)
-        })
+        .map(|game| PathBuf::from(&game.install_dir));
+    let steam = manifests
+        .iter()
+        .find(|manifest| manifest.app_id == app_id)
+        .map(drydock_core::SteamManifest::install_dir);
+    match (registered, steam) {
+        (Some(registered), Some(steam)) if !registered.is_dir() && steam.is_dir() => Some(steam),
+        (registered, steam) => registered.or(steam),
+    }
 }
 /// A running (or just-finished) depot download or verify, driven by a background thread.
 pub(crate) struct DownloadJob {

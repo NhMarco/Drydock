@@ -28,7 +28,7 @@ use sha2::Sha256;
 use thiserror::Error;
 
 use crate::catalog::CatalogApp;
-use crate::login::{Session, current_token, note_login_required};
+use crate::login::{Session, current_token, note_banned, note_login_required};
 use crate::mfb::{
     DenuvoFix, FixList, RepositoryFile, SteamServiceManifest, SteamServicePackage, matches_git_blob_sha,
 };
@@ -56,6 +56,9 @@ pub struct ProxyClient {
 
 impl ProxyClient {
     pub fn new() -> Result<Self, ProxyError> {
+        if let Some(problem) = crate::config::proxy_base_url_problem() {
+            return Err(ProxyError::InvalidAddress(problem));
+        }
         let base_url = proxy_base_url().ok_or(ProxyError::MissingConfig)?;
         let secret = hmac_secret().ok_or(ProxyError::MissingConfig)?;
         let client = Client::builder()
@@ -342,17 +345,19 @@ impl ProxyClient {
     /// Whether the proxy offers or requires a Discord login, and whom the current session (if any)
     /// belongs to — `user` is `None` when no session was sent or the proxy no longer accepts it.
     ///
-    /// Retries once briefly on a transient connect/timeout failure at startup so brief DNS, TLS,
-    /// or system-proxy wakeups do not immediately send the user to the offline screen.
+    /// Retries once briefly when the connection fails at startup so brief DNS, TLS, or system-proxy
+    /// wakeups do not immediately send the user to the offline screen. A server that takes the
+    /// connection but does not answer is given up on quickly: the user waits on this at every start.
     pub fn login_status(&self) -> Result<LoginStatus, ProxyError> {
-        let response = match self.send("/v1/auth/session") {
-            Ok(response) => response,
-            Err(ProxyError::Network(err)) if err.is_connect() || err.is_timeout() => {
+        const TIMEOUT: Option<Duration> = Some(Duration::from_secs(15));
+        let response = match self.get("/v1/auth/session", TIMEOUT) {
+            Err(ProxyError::Network(err)) if err.is_connect() => {
                 std::thread::sleep(Duration::from_millis(600));
-                self.send("/v1/auth/session")?
+                self.get("/v1/auth/session", TIMEOUT)?
             }
-            Err(err) => return Err(err),
+            answer => answer?,
         };
+        let response = Self::check_status(response)?;
         let status: SessionDto = serde_json::from_slice(&read_capped(response, 64 * 1024)?)?;
         Ok(LoginStatus {
             available: status.login.available,
@@ -441,6 +446,19 @@ impl ProxyClient {
                     Err(ProxyError::LoginRequired)
                 } else {
                     Err(ProxyError::Unauthorized)
+                }
+            }
+            StatusCode::FORBIDDEN => {
+                let refused = response.error_for_status_ref().err();
+                // Parsed rather than searched for: a CDN's own block page also says "banned".
+                let banned = response
+                    .json::<serde_json::Value>()
+                    .is_ok_and(|body| body["error"] == "banned");
+                if banned {
+                    note_banned();
+                    Err(ProxyError::Banned)
+                } else {
+                    Err(refused.map_or(ProxyError::Unauthorized, ProxyError::Network))
                 }
             }
             _ => Ok(response.error_for_status()?),
@@ -819,6 +837,10 @@ pub enum ProxyError {
     Unauthorized,
     #[error("Sign in with Discord first (Settings ▸ Discord login)")]
     LoginRequired,
+    #[error("This Discord account is blocked")]
+    Banned,
+    #[error("The configured proxy address cannot be used: {0}")]
+    InvalidAddress(&'static str),
     #[error("The proxy offered a file with an unusable name: {0}")]
     UnsafeFileName(String),
     #[error("A proxy response exceeded the maximum allowed size")]
@@ -1120,6 +1142,41 @@ mod tests {
         let err = client.login_status().expect_err("must require login");
         assert!(matches!(err, ProxyError::LoginRequired));
         assert_eq!(server.join().expect("server"), 1);
+    }
+
+    #[test]
+    fn only_the_proxys_own_ban_answer_counts_as_a_blocked_account() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let _clock = lock_clock_for_test();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let server = std::thread::spawn(move || {
+            for body in [r#"{"error":"banned"}"#, "<h1>Your IP has been banned</h1>"] {
+                let (mut stream, _) = listener.accept().expect("connection");
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut line = String::new();
+                while reader.read_line(&mut line).expect("line") > 2 {
+                    line.clear();
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .expect("write");
+            }
+        });
+        let client = ProxyClient {
+            client: Client::builder().build().expect("client"),
+            base_url: format!("http://127.0.0.1:{port}"),
+            secret: "test".to_owned(),
+        };
+        assert!(matches!(client.login_status(), Err(ProxyError::Banned)));
+        assert!(crate::login::take_banned());
+        assert!(matches!(client.login_status(), Err(ProxyError::Network(_))));
+        assert!(!crate::login::take_banned());
+        server.join().expect("server");
     }
 
     #[test]

@@ -134,7 +134,7 @@ impl FileTransaction {
         let mut failures = Vec::new();
         for (target, backup) in self.changed.iter().rev() {
             let result = match backup {
-                Some(source) => self.scope.replace(source, target),
+                Some(source) => self.scope.restore(source, target),
                 None => self.scope.remove(target).or_else(|error| {
                     if error.kind() == io::ErrorKind::NotFound {
                         Ok(())

@@ -294,16 +294,17 @@ impl ServerPool {
         &self.servers[index]
     }
 
-    /// The index of the server to use next. `avoid` is a server that just failed this request; it
-    /// is only picked again when it is the only one.
+    /// The index of the server to use next. `avoid` lists servers that failed this request; they
+    /// are only picked again when no other exists.
     #[must_use]
-    pub fn pick(&self, avoid: Option<usize>) -> usize {
+    pub fn pick(&self, avoid: &[usize]) -> usize {
         let count = self.servers.len();
         let pick = self.picks.fetch_add(1, Ordering::Relaxed);
         let random = mix(self.seed ^ pick);
         let now = Instant::now();
         let scores = self.scores.lock().unwrap_or_else(PoisonError::into_inner);
-        let allowed = |index: &usize| count == 1 || Some(*index) != avoid;
+        let all_avoided = (0..count).all(|index| avoid.contains(&index));
+        let allowed = |index: &usize| all_avoided || !avoid.contains(index);
         let mut candidates: Vec<usize> = (0..count)
             .filter(allowed)
             .filter(|index| scores[*index].resting_until.is_none_or(|until| until <= now))
@@ -502,7 +503,7 @@ mod tests {
         pool.record(3, megabyte, Duration::from_millis(60));
         let mut hits = [0usize; 4];
         for _ in 0..4000 {
-            hits[pool.pick(None)] += 1;
+            hits[pool.pick(&[])] += 1;
         }
         assert!(
             hits[1] + hits[3] > 2 * (hits[0] + hits[2]),
@@ -519,13 +520,13 @@ mod tests {
         let pool = pool(3);
         pool.record_failure(0);
         for _ in 0..500 {
-            assert_ne!(pool.pick(None), 0);
-            assert_ne!(pool.pick(Some(1)), 1);
+            assert_ne!(pool.pick(&[]), 0);
+            assert_ne!(pool.pick(&[1]), 1);
         }
         // With nothing else left, even a resting or just-failed server is used.
         let single = self::pool(1);
         single.record_failure(0);
-        assert_eq!(single.pick(Some(0)), 0);
+        assert_eq!(single.pick(&[0]), 0);
     }
 
     #[test]

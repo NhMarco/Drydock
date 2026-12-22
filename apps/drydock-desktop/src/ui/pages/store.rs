@@ -7,13 +7,14 @@ impl DrydockApp {
         self.store_details = None;
         self.store_loading = true;
         self.screenshot_index = 0;
+        let cache_directory = self.paths.cache_dir().join("store-details");
         if self.offline_mode {
+            self.store_details = SteamStoreClient::cached_details(&cache_directory, app_id);
             self.store_loading = false;
             self.store_receiver = None;
             return;
         }
 
-        let cache_directory = self.paths.cache_dir().join("store-details");
         self.store_receiver = Some(self.spawn_with_repaint(move || {
             let result = SteamStoreClient::new(cache_directory)
                 .and_then(|client| client.details(app_id))
@@ -337,6 +338,10 @@ impl DrydockApp {
     pub(in crate::ui) fn store_denuvo_watch(&mut self, ui: &mut egui::Ui) -> Option<StoreAction> {
         store_section_heading(ui, "GAMES WITH DENUVO", &mut self.store_view);
         if !self.denuvo_loaded {
+            if self.offline_mode {
+                ui.label(RichText::new("No saved Denuvo list. Reconnect to load it.").color(MUTED));
+                return None;
+            }
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(16.0).color(ACCENT));
                 ui.add_space(8.0);
@@ -348,15 +353,16 @@ impl DrydockApp {
             });
             return None;
         }
-        ui.label(
-            RichText::new(format!(
-                "{} games currently ship with Denuvo — these are the titles {product} activates.",
-                group_thousands(self.denuvo_appids.len()),
-                product = BRAND.name
-            ))
-            .size(12.5)
-            .color(MUTED),
-        );
+        let count = group_thousands(self.denuvo_appids.len());
+        let description = if self.offline_mode {
+            format!("Offline — showing {count} games from the saved Denuvo list.")
+        } else {
+            format!(
+                "{count} games currently ship with Denuvo — these are the titles {} activates.",
+                BRAND.name
+            )
+        };
+        ui.label(RichText::new(description).size(12.5).color(MUTED));
         ui.add_space(14.0);
         let limit = self.denuvo_visible_limit;
         let total = self.denuvo_catalog_indices.len();
@@ -392,6 +398,10 @@ impl DrydockApp {
     /// searchable list. Independent of the Steam feed.
     pub(in crate::ui) fn store_repacks(&mut self, ui: &mut egui::Ui) -> Option<StoreAction> {
         if !self.repacks_loaded {
+            if self.offline_mode {
+                ui.label(RichText::new("Reconnect to load the repack list.").color(MUTED));
+                return None;
+            }
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(16.0).color(ACCENT));
                 ui.add_space(8.0);

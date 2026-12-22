@@ -239,6 +239,7 @@ fn consecutive_completed_jobs_register_their_actual_roots() {
         settings.download_queue.push(crate::settings::QueuedDownload {
             app_id: id,
             name: id.to_string(),
+            install_dir: None,
             cracked: false,
             source: String::new(),
         });

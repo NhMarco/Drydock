@@ -282,7 +282,7 @@ impl DiskImageCache {
     ///
     /// Deliberately **not** `DefaultHasher`: its output is unspecified and changes between Rust
     /// releases, which silently orphaned every cached image on each toolchain bump.
-    fn path_for(&self, uri: &str) -> PathBuf {
+    pub(crate) fn path_for(&self, uri: &str) -> PathBuf {
         use sha2::{Digest as _, Sha256};
         let digest = Sha256::digest(uri.as_bytes());
         let mut name = String::with_capacity(32);
@@ -394,10 +394,7 @@ impl BytesLoader for DiskImageCache {
             _ => {}
         }
         // Keep the URI retryable and prevent fallback to egui's HTTP loader while offline.
-        if ctx
-            .data(|data| data.get_temp::<bool>(eframe::egui::Id::new("drydock-offline")))
-            .unwrap_or(false)
-        {
+        if is_offline(ctx) {
             return Ok(BytesPoll::Pending { size: None });
         }
         state.entries.insert(uri.to_owned(), Entry::Pending);
@@ -474,6 +471,11 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&temporary);
     }
     result
+}
+
+pub(crate) fn is_offline(ctx: &eframe::egui::Context) -> bool {
+    ctx.data(|data| data.get_temp::<bool>(eframe::egui::Id::new("drydock-offline")))
+        .unwrap_or(false)
 }
 
 #[cfg(test)]

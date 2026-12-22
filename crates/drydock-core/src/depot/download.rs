@@ -22,8 +22,6 @@ use crate::proxy::{ProxyClient, ProxyError};
 /// another server (and gets at least one try per server), and so does a response that does not
 /// decode and check out.
 const CHUNK_ATTEMPTS: usize = 4;
-const MAXIMUM_CHUNK_ATTEMPTS: usize = 8;
-const MAXIMUM_NOT_FOUND_ATTEMPTS: usize = 2;
 const MAXIMUM_MANIFEST_ENTRY_BYTES: usize = 64 * 1024 * 1024;
 const MAXIMUM_KEY_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -872,17 +870,18 @@ impl Engine<'_> {
 
     /// Fetches a chunk's encrypted bytes, moving on to another server whenever one fails.
     fn fetch(&self, task: &ChunkTask) -> Result<(usize, Vec<u8>), DepotDownloadError> {
-        let mut avoid = None;
+        // Servers that failed this chunk, passed over until every other one had its turn, and those
+        // that do not have it at all, never asked again.
+        let mut avoid: Vec<usize> = Vec::new();
+        let mut missing: Vec<usize> = Vec::new();
         let mut last = None;
-        let mut not_found_attempts = 0usize;
-        let max_attempts = CHUNK_ATTEMPTS.max(self.pool.len()).min(MAXIMUM_CHUNK_ATTEMPTS);
-        for _ in 0..max_attempts {
+        for _ in 0..CHUNK_ATTEMPTS.max(self.pool.len()) {
             // Between attempts as well: a chunk no server wants to serve must not keep a pause
             // waiting for every server in the pool to time out in turn.
             if self.stopped() {
                 return Err(DepotDownloadError::Cancelled);
             }
-            let server = self.pool.pick(avoid);
+            let server = self.pool.pick(&avoid);
             let started = Instant::now();
             match self
                 .cdn
@@ -896,19 +895,19 @@ impl Engine<'_> {
                 }
                 // A stopped transfer says nothing about the server, so it keeps its score.
                 Err(CdnError::Cancelled) => return Err(DepotDownloadError::Cancelled),
-                Err(CdnError::Status(404)) => {
-                    self.pool.record_failure(server);
-                    avoid = Some(server);
-                    not_found_attempts += 1;
-                    last = Some(CdnError::Status(404));
-                    if not_found_attempts >= MAXIMUM_NOT_FOUND_ATTEMPTS.min(self.pool.len().max(1)) {
-                        break;
-                    }
-                }
                 Err(error) => {
                     self.pool.record_failure(server);
-                    avoid = Some(server);
+                    avoid.push(server);
+                    if matches!(error, CdnError::Status(404)) {
+                        missing.push(server);
+                    }
                     last = Some(error);
+                    if missing.len() >= self.pool.len() {
+                        break;
+                    }
+                    if avoid.len() >= self.pool.len() {
+                        avoid.clone_from(&missing);
+                    }
                 }
             }
         }
@@ -1935,6 +1934,48 @@ mod tests {
             result,
             Err(DepotDownloadError::Cdn(CdnError::Status(404)))
         ));
+    }
+
+    #[test]
+    fn a_chunk_only_one_server_has_is_still_found() {
+        let key = [5u8; 32];
+        let raw = b"an old build's chunk".to_vec();
+        let (chunk, body) = cdn_chunk(8, &raw, 0, &key);
+        let mut stocked = vec![HashMap::new(); 9];
+        stocked.push(HashMap::from([(chunk.id_hex(), body)]));
+        let servers: Vec<_> = stocked
+            .into_iter()
+            .map(|bodies| ContentServer {
+                host: ChunkServer::start(bodies, None).host,
+                https: false,
+            })
+            .collect();
+        let mut keys = DepotKeys::default();
+        keys.0.insert(1, key);
+        let data = DepotData {
+            app_id: 1,
+            keys,
+            manifests: vec![manifest_with(vec![FileEntry {
+                path: "old.bin".into(),
+                size: raw.len() as u64,
+                flags: 0,
+                chunks: vec![chunk],
+            }])],
+            ..DepotData::default()
+        };
+        let root = tempfile::tempdir().unwrap();
+        download_from(
+            &data,
+            root.path(),
+            &CdnClient::new().unwrap(),
+            servers,
+            &AtomicBool::new(false),
+            1,
+            None,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(root.path().join("old.bin")).unwrap(), raw);
     }
 
     #[test]
