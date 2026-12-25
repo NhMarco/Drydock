@@ -48,6 +48,7 @@ impl DrydockApp {
         self.outdate_running_scan();
         self.cloud_dll_status = self.steam.root.as_deref().map(cloud::dll_status);
         self.cloud_provider = cloud::current_provider();
+        self.sync_service_preferences();
     }
 
     pub(in crate::ui) fn start_cloud_download(&mut self) {
@@ -287,12 +288,13 @@ impl DrydockApp {
                 ui.add_space(8.0);
                 if let Some(current) = self.cloud_provider {
                     ui.label(
-                        RichText::new(format!("Active: {}", current.display_name()))
+                        RichText::new(format!("Saved provider: {}", current.display_name()))
                             .size(11.0)
                             .color(MUTED),
                     );
                     ui.add_space(6.0);
                 }
+                ui.label(RichText::new("Install CloudRedirect and save your provider here to enable it. For older setups, save again or sign in once. Restart Steam to apply.").size(11.0).color(MUTED));
                 ui.add_enabled_ui(self.cloud_oauth_receiver.is_none(), |ui| {
                     egui::ComboBox::from_id_salt("cloud_provider")
                         .selected_text(self.cloud.provider.display_name())

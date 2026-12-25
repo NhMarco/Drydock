@@ -116,7 +116,11 @@ impl ProxyClient {
             }
             None => format!("/v1/lua/{app_id}"),
         };
-        let response = self.send(&path)?;
+        let response = if source.is_none() || source == Some("depotbox") {
+            Self::check_status(self.get(&path, Some(Duration::from_secs(420)))?)?
+        } else {
+            self.send(&path)?
+        };
         let bytes = read_capped(response, MAXIMUM_LUA_BYTES)?;
         if bytes.is_empty() || !looks_like_lua(&bytes) {
             return Err(ProxyError::InvalidLua(app_id));
@@ -209,6 +213,16 @@ impl ProxyClient {
         source: Option<&str>,
         cancel: &AtomicBool,
     ) -> Result<Vec<u8>, ProxyError> {
+        self.depot_package_with_origin(app_id, source, cancel)
+            .map(|(bytes, _)| bytes)
+    }
+
+    pub(crate) fn depot_package_with_origin(
+        &self,
+        app_id: u32,
+        source: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> Result<(Vec<u8>, Option<crate::sources::DepotSource>), ProxyError> {
         if cancel.load(Ordering::Relaxed) {
             return Err(ProxyError::Cancelled);
         }
@@ -221,14 +235,24 @@ impl ProxyClient {
             }
             None => format!("/v1/depot/package/{app_id}"),
         };
-        // The upstream packages the depot on demand, which can take minutes for a large title, so
-        // override the client's default request timeout with a generous one.
-        let response = self.get(&path, Some(Duration::from_secs(600)))?;
+        // Automatic mode can wait for all three providers in sequence (15 + 5 + 5 minutes).
+        let seconds = match source {
+            None => 1_620,
+            Some("depotbox") => 960,
+            Some(_) => 600,
+        };
+        let response = self.get(&path, Some(Duration::from_secs(seconds)))?;
         if response.status() == StatusCode::NOT_FOUND {
             return Err(ProxyError::DepotUnavailable(app_id));
         }
         let response = Self::check_status(response)?;
-        read_capped_cancellable(response, MAXIMUM_DEPOT_MANIFEST_ZIP_BYTES, cancel)
+        let origin = source
+            .or_else(|| response.headers().get("x-depot-source")?.to_str().ok())
+            .and_then(crate::sources::DepotSource::from_key);
+        Ok((
+            read_capped_cancellable(response, MAXIMUM_DEPOT_MANIFEST_ZIP_BYTES, cancel)?,
+            origin,
+        ))
     }
 
     /// The app's achievement schema as a gbe_fork `achievements.json` array (text), for the local

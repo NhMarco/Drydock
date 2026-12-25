@@ -23,6 +23,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+pub mod guard;
+
 /// A `.payload-*` staging directory untouched for this long belongs to a save that never finished.
 const STALE_STAGING_AGE: Duration = Duration::from_secs(60 * 60);
 
@@ -90,6 +92,11 @@ impl AppPayloadStore {
         Self {
             root: data_directory.join("apps"),
         }
+    }
+
+    #[must_use]
+    pub fn apps_directory(&self) -> &Path {
+        &self.root
     }
 
     #[must_use]
@@ -168,6 +175,40 @@ impl AppPayloadStore {
         lua: Option<(&str, &[u8])>,
         manifests: &BTreeMap<String, Vec<u8>>,
     ) -> io::Result<()> {
+        self.save_from(app_id, lua, manifests, None)
+    }
+
+    /// Publish the inventory together with the bytes. A failed swap keeps the old inventory.
+    pub fn save_from(
+        &self,
+        app_id: u32,
+        lua: Option<(&str, &[u8])>,
+        manifests: &BTreeMap<String, Vec<u8>>,
+        source: Option<crate::sources::DepotSource>,
+    ) -> io::Result<()> {
+        self.publish(app_id, lua, manifests, source, None)
+    }
+
+    /// Keep the previous checksums on a partial import. Only the files the user
+    /// actually selected can establish a new baseline.
+    pub fn save_merged(
+        &self,
+        app_id: u32,
+        lua: Option<(&str, &[u8])>,
+        merged: &BTreeMap<String, Vec<u8>>,
+        imported: &BTreeMap<String, Vec<u8>>,
+    ) -> io::Result<()> {
+        self.publish(app_id, lua, merged, None, Some(imported))
+    }
+
+    fn publish(
+        &self,
+        app_id: u32,
+        lua: Option<(&str, &[u8])>,
+        manifests: &BTreeMap<String, Vec<u8>>,
+        source: Option<crate::sources::DepotSource>,
+        imported: Option<&BTreeMap<String, Vec<u8>>>,
+    ) -> io::Result<()> {
         if lua.is_some_and(|(name, _)| !is_safe_name(name))
             || manifests.keys().any(|name| !is_safe_name(name))
         {
@@ -196,6 +237,13 @@ impl AppPayloadStore {
         for (name, bytes) in manifests {
             fs::write(staged.path().join(name), bytes)?;
         }
+        guard::write_inventory(
+            staged.path(),
+            app_id,
+            manifests,
+            source,
+            imported.map(|added| (directory.as_path(), added)),
+        )?;
         if backup.exists() {
             fs::remove_dir_all(&backup)?;
         }
@@ -514,7 +562,11 @@ mod tests {
                 &manifests(&[("1_1.manifest", b"abc")]),
             )
             .expect("save");
-        assert_eq!(store.size_bytes(), 13);
+        let inventory = fs::metadata(store.app_directory(9).join(guard::INDEX))
+            .unwrap()
+            .len();
+        assert!(inventory > 0);
+        assert_eq!(store.size_bytes(), 13 + inventory);
         assert!(store.has(9));
         assert!(!store.has(999));
 

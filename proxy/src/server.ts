@@ -147,7 +147,7 @@ async function main(): Promise<void> {
     rateMax: config.depotRateMax,
     rateWindowMs: config.depotRateWindowSeconds * 1000,
   });
-  registerSourcesRoute(app, config.providerSources, providerIndex, authHook);
+  registerSourcesRoute(app, config.providerSources, providerIndex, authHook, cooldown);
   registerDiscordAuthRoutes(app, config, new DiscordClient(config), loginAuthHook);
 
   if (!config.requireAuth) {

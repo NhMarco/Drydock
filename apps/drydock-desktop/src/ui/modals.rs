@@ -102,6 +102,9 @@ impl DrydockApp {
                             Some(report) => {
                                 for row in &report.rows {
                                     let (note, tone, enabled) = source_note(row, report.steam_build);
+                                    if row.retry_at.is_some_and(|retry| retry > Instant::now()) {
+                                        ui.ctx().request_repaint_after(Duration::from_secs(1));
+                                    }
                                     let selected = picker.choice == Some(row.source);
                                     if source_option(ui, selected, row.source.label(), &note, tone, enabled)
                                         .clicked()

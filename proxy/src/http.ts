@@ -4,6 +4,11 @@
 
 import { isIP } from "node:net";
 import { PassThrough, Readable } from "node:stream";
+import { Agent } from "undici";
+
+// Node's fetch otherwise times out waiting for headers after five minutes.
+// The per-request AbortController still bounds the complete download.
+const longRequestAgent = new Agent({ headersTimeout: 0 });
 
 export interface Deadline {
   /** How the upstream is named in error messages, e.g. "DepotBox". */
@@ -142,7 +147,10 @@ export async function fetchWithDeadline(
     for (let redirects = 0; ; redirects += 1) {
       let response: Response;
       try {
-        response = await fetch(target, { headers: sent, signal: controller.signal, redirect: "manual" });
+        response = await fetch(target, {
+          headers: sent, signal: controller.signal, redirect: "manual",
+          ...(timeoutMs >= 300_000 ? { dispatcher: longRequestAgent } : {}),
+        });
       } catch {
         throw failure(controller.signal.aborted, deadline);
       }

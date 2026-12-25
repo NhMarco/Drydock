@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Fastify, { type FastifyBaseLogger } from "fastify";
 import { ProviderIndex, buildListing } from "./providerIndex.js";
-import { MergedGamelistSource, MergedLuaSource } from "./merged.js";
+import { MergedGamelistSource, MergedLuaSource, ProviderCooldown } from "./merged.js";
 import { registerSourcesRoute } from "./routes/sources.js";
 import { registerLuaRoute } from "./routes/lua.js";
 import { UpstreamError } from "./upstream.js";
@@ -65,6 +65,35 @@ test("the gamelist merge fills the index, and a provider that failed keeps its l
   await merged.fetchMerged();
   assert.equal(index.lookup("ryu", 730)?.listed, true);
   assert.equal(index.lookup("depotbox", 5)?.listed, true, "the failed provider's listing stays");
+  assert.equal(index.isStale("depotbox"), true);
+  assert.equal(index.isStale("ryu"), false);
+});
+
+test("the picker reports a failed catalog and a rate limit only until recovery", async () => {
+  const index = new ProviderIndex(null, log);
+  const cooldown = new ProviderCooldown();
+  const app = Fastify();
+  const name = "steamtools";
+  let games: { appid: number; name: string }[] = [];
+  const source = { fetchGamelist: async () => JSON.stringify({ games }) };
+  const merged = new MergedGamelistSource([{ name, source }], log, index);
+  registerSourcesRoute(app, [name], index, async () => {}, cooldown);
+  const read = async () => (await app.inject({ url: "/v1/sources/480" })).json().sources[0];
+  try {
+    await assert.rejects(merged.fetchMerged(), /Empty provider/);
+    games = [{ appid: 480, name: " " }];
+    await assert.rejects(merged.fetchMerged(), /Empty provider/);
+    cooldown.noteFailure(name, new UpstreamError(429, "busy", 60));
+    const limited = await read();
+    assert.ok(limited.retry_after_seconds > 0 && limited.retry_after_seconds <= 60);
+    assert.equal(limited.catalog_stale, true);
+    games = [{ appid: 480, name: "test" }];
+    await merged.fetchMerged();
+    cooldown.noteFailure(name, new UpstreamError(429, "expired", 0));
+    assert.deepEqual(await read(), { name, listed: null, updated: null });
+  } finally {
+    await app.close();
+  }
 });
 
 test("GET /v1/sources/:appid answers in provider order", async () => {

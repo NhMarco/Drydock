@@ -10,9 +10,27 @@ is tried first; the others fill what it is missing, so one being down does not t
 
 | Provider | Credential | Notes |
 | --- | --- | --- |
-| `ryu` | `RYU_AUTH_CODE` | **The default.** `generator.ryuu.lol`; `secure_download` returns the manifests+lua ZIP |
-| `depotbox` | `DEPOTBOX_API_KEY` | `depotbox.lol`; builds Lua on demand (`DEPOTBOX_LUA_TIMEOUT_MS`, default 90 s) and lists no tags |
-| `steamtools` | `STEAMTOOLS_API_KEY` | `api.steamtools.app`; also backs `/v1/app-info`. The key allows 85 requests/min plus a daily quota |
+| `ryu` | `RYU_AUTH_CODE` | **The default.** Uses the reseller API at `generator.ryuu.lol` for Lua and packages. Known app types such as DLC and Demo appear as catalog tags. |
+| `depotbox` | `DEPOTBOX_API_KEY` | `depotbox.lol` builds Lua and packages on demand. Its catalog omits build dates. |
+| `steamtools` | `STEAMTOOLS_API_KEY` | `api.steamtools.app` enforces per-minute and daily quotas. Its catalog includes apps even when a package is unavailable. |
+
+DepotBox has five minutes for Lua (`DEPOTBOX_LUA_TIMEOUT_MS`) and fifteen minutes for packages
+(`DEPOTBOX_PACKAGE_TIMEOUT_MS`). An explicit `DEPOT_PACKAGE_TIMEOUT_MS` still applies to every
+provider unless overridden for DepotBox. Other providers default to five minutes for packages.
+Allow enough time at the reverse proxy for sequential fallback, up to 25 minutes plus transfer time
+with all three providers enabled at their defaults.
+
+In Nginx Proxy Manager, add the following directive in **Advanced** for the Drydock proxy host.
+It allows the upstream to wait for a generated response without changing other hosts. A shorter
+timeout on another gateway in front of this host can still end the request early.
+
+```nginx
+proxy_read_timeout 30m;
+```
+
+`GET /v1/sources/:appid` includes `retry_after_seconds` during a provider cooldown and
+`catalog_stale: true` if its last refresh failed. A stale listing may no longer reflect availability.
+Both fields are optional for compatibility with existing clients.
 
 `PROVIDER_SOURCES` defaults to `ryu` alone. A provider that is not listed is fully off and is never
 contacted — and **its credential is not required to boot**, so running Ryu-only needs no SteamTools
@@ -35,10 +53,10 @@ asked, and its answer is cached apart from the automatic one. A name that is not
 **Hubcap Manifest is not a proxy provider.** Its downloads are capped per day and per key, so users
 bring their own key in the app's settings, and the app talks to `hubcapmanifest.com` directly.
 
-A second group of payloads — the Steam Service (OST) files, the Denuvo fixes, the repacks list and
-the Ubisoft magicfiles — is served from a GitHub repository (`GITHUB_OWNER`/`GITHUB_REPO`) rather
-than from a provider. Those endpoints need `GITHUB_TOKEN` when that repository is private; without
-it the proxy still starts and everything else keeps working, with a warning at boot.
+The desktop app fetches the Steam Service directly from public releases and maintains local
+preferences in the Steam folder. The legacy service routes, Denuvo fixes, repacks list and
+Ubisoft magicfiles use a GitHub repository (`GITHUB_OWNER`/`GITHUB_REPO`). Those endpoints
+need `GITHUB_TOKEN` for private repositories. With no token the proxy logs a warning at boot.
 
 **Fixes only for games that run from Steam alone.** A game that starts through a third-party launcher
 needs more than a fix carries, so `FIX_BLOCKED_LAUNCHERS` (default `ea,ubisoft,rockstar`; `none`

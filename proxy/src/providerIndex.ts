@@ -49,6 +49,7 @@ export function buildListing(name: string, games: readonly object[]): ProviderLi
   const field = UPDATED_FIELD[name];
   const rows: [number, number][] = [];
   for (const game of games) {
+    if (!game) continue;
     const entry = game as Record<string, unknown>;
     const appid = toAppId(entry.appid);
     if (appid !== null) rows.push([appid, field ? toSeconds(entry[field]) : 0]);
@@ -95,6 +96,7 @@ const fromBase64 = (text: string): Uint32Array | null => {
 
 export class ProviderIndex {
   private readonly listings = new Map<string, ProviderListing>();
+  private readonly stale = new Set<string>();
 
   constructor(
     private readonly file: string | null,
@@ -102,8 +104,17 @@ export class ProviderIndex {
   ) {}
 
   /** Replaces one provider's listing (a provider whose list failed keeps its previous one). */
-  set(name: string, listing: ProviderListing): void {
-    this.listings.set(name, listing);
+  set(name: string, listing: ProviderListing | null): void {
+    if (listing) this.listings.set(name, listing);
+    this.stale.delete(name);
+  }
+
+  markStale(name: string): void {
+    this.stale.add(name);
+  }
+
+  isStale(name: string): boolean {
+    return this.stale.has(name);
   }
 
   /** What `name` says about `appid`, or `null` when nothing is known about that provider yet. */

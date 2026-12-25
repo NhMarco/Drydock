@@ -149,6 +149,7 @@ impl DrydockApp {
             }
         }
         self.service_status = None;
+        self.sync_service_preferences();
         self.refresh_service_status();
     }
 

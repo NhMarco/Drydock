@@ -12,6 +12,8 @@ rust-version.workspace = true
 toml = "0.5"
 
 [dependencies]
+# Edit only the service settings owned by Drydock, retaining other settings and comments.
+toml_edit = "0.25"
 serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true

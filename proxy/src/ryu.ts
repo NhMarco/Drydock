@@ -3,12 +3,10 @@
 // per-app depot package shape Drydock already consumes: a ZIP of `<depot>_<manifestid>.manifest` files
 // plus an `<appid>.lua` that carries the depot keys (`addappid(<depot>, 0|1, "<hex>")`).
 //
-// Endpoints (for reference; only the depot package is wired today):
+// Reseller endpoints used with the existing server credentials:
 //   GET /secure_download?appid=<id>&auth_code=<code>       -> application/zip (manifests + lua)
 //   GET /resellerlua?appid=<id>&auth_code=<code>           -> text/plain lua
 //   GET /files/games.json                                  -> public games list (no auth)
-//   GET /files/fixes.json                                  -> public fixes list (no auth)
-//   GET /fixes/<name>.zip?auth_code=<code>                 -> fix archive
 
 import type { Config } from "./config.js";
 import { UpstreamError, upstreamError, type LuaResult } from "./upstream.js";
@@ -48,13 +46,15 @@ export class RyuClient implements GamelistSource, LuaSource {
     const list = raw;
     return list
       .map((entry) => {
-        const game = entry as { appid?: unknown; name?: unknown; tags?: unknown; updated_date?: unknown };
+        if (!entry || typeof entry !== "object") return null;
+        const game = entry as { appid?: unknown; name?: unknown; tags?: unknown; updated_date?: unknown; type?: unknown };
         const appid = Number.parseInt(String(game.appid ?? ""), 10);
         if (!Number.isInteger(appid) || appid <= 0) return null;
         return {
           appid,
           name: String(game.name ?? ""),
           tags: Array.isArray(game.tags) ? game.tags : [],
+          ...(typeof game.type === "string" ? { kind: game.type } : {}),
           // When Ryu last updated the unlock, for the app's source picker (providerIndex.ts); the
           // served gamelist is compacted without it.
           ...(typeof game.updated_date === "string" ? { updated_date: game.updated_date } : {}),

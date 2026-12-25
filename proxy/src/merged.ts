@@ -16,6 +16,7 @@ export interface RawGame {
   appid?: unknown;
   name?: unknown;
   tags?: unknown;
+  kind?: string;
 }
 
 function toAppId(value: unknown): number | null {
@@ -52,11 +53,16 @@ export class ProviderCooldown {
   private readonly until = new Map<string, number>();
 
   isCooling(name: string): boolean {
+    return this.retryAfterSeconds(name) > 0;
+  }
+
+  retryAfterSeconds(name: string): number {
     const until = this.until.get(name);
-    if (until === undefined) return false;
-    if (until > Date.now()) return true;
+    if (until === undefined) return 0;
+    const remaining = until - Date.now();
+    if (remaining > 0) return Math.ceil(remaining / 1000);
     this.until.delete(name);
-    return false;
+    return 0;
   }
 
   noteFailure(name: string, error: unknown): void {
@@ -117,20 +123,23 @@ export class MergedGamelistSource implements GamelistSource {
           const games = named.source.fetchGames
             ? await named.source.fetchGames()
             : parseGames(await named.source.fetchGamelist());
-          const listing = this.index ? buildListing(named.name, games) : null;
-          if (listing) this.index?.set(named.name, listing);
           for (const game of games) {
+            if (!game || typeof game.name !== "string" || !game.name.trim()) continue;
             const appid = toAppId(game.appid);
             if (!appid) continue;
             // A provider without tags (DepotBox) keeps the tags a lower-priority one had, so the
             // NSFW filter still sees them.
             const previous = byId.get(appid);
-            byId.set(appid, previous && hasTags(previous) && !hasTags(game) ? { ...game, tags: previous.tags } : game);
+            const merged = previous && hasTags(previous) && !hasTags(game) ? { ...game, tags: previous.tags } : game;
+            byId.set(appid, previous?.kind && !merged.kind ? { ...merged, kind: previous.kind } : merged);
             count += 1;
           }
+          if (!count) throw new UpstreamError(502, "Empty provider catalog.");
+          this.index?.set(named.name, buildListing(named.name, games));
         }
         counts[named.name] = count;
       } catch (error) {
+        this.index?.markStale(named.name);
         failures += 1;
         firstError ??= error;
         this.log.warn({ err: error, source: named.name }, `${named.name} gamelist failed; skipping it.`);

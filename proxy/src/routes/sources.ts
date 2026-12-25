@@ -11,6 +11,7 @@
 import type { FastifyInstance, preHandlerHookHandler } from "fastify";
 import type { DepotPackageSourceName } from "../config.js";
 import type { ProviderIndex } from "../providerIndex.js";
+import type { ProviderCooldown } from "../merged.js";
 import { parseAppId } from "../appId.js";
 
 export function registerSourcesRoute(
@@ -18,13 +19,19 @@ export function registerSourcesRoute(
   providers: readonly DepotPackageSourceName[],
   index: ProviderIndex,
   authHook: preHandlerHookHandler,
+  cooldown?: ProviderCooldown,
 ): void {
   app.get<{ Params: { appid: string } }>("/v1/sources/:appid", { preHandler: authHook }, async (req, reply) => {
     const id = parseAppId(req.params.appid);
     if (id === null) return reply.code(400).send({ error: "invalid_appid" });
     const sources = providers.map((name) => {
       const answer = index.lookup(name, id);
-      return { name, listed: answer?.listed ?? null, updated: answer?.updated ?? null };
+      const retry = cooldown?.retryAfterSeconds(name);
+      return {
+        name, listed: answer?.listed ?? null, updated: answer?.updated ?? null,
+        ...(index.isStale(name) ? { catalog_stale: true } : {}),
+        ...(retry ? { retry_after_seconds: retry } : {}),
+      };
     });
     return reply.code(200).header("Cache-Control", "no-store").send({ sources });
   });

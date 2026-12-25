@@ -451,6 +451,8 @@ fn each_source_says_how_current_it_is() {
         listed,
         updated,
         needs_update,
+        retry_at: None,
+        catalog_stale: false,
     };
     let steam_build = Some(1_791_486_413); // 08 Oct 2026
     let note = |row: SourceRow| source_note(&row, steam_build);
@@ -461,8 +463,16 @@ fn each_source_says_how_current_it_is() {
     );
     assert_eq!(
         note(row(DepotSource::DepotBox, Some(true), None, false)).1,
-        NoteTone::Current
+        NoteTone::Neutral
     );
+    let mut stale = row(DepotSource::Ryu, Some(false), None, false);
+    stale.catalog_stale = true;
+    stale.retry_at = Some(Instant::now() + Duration::from_secs(30));
+    let (text, tone, enabled) = source_note(&stale, steam_build);
+    assert!(text.contains("retry") && !enabled && tone == NoteTone::Outdated);
+    stale.retry_at = Some(Instant::now() - Duration::from_secs(1));
+    let (text, tone, enabled) = source_note(&stale, steam_build);
+    assert!(text.contains("uncertain") && enabled && tone == NoteTone::Outdated);
     assert_eq!(
         note(row(DepotSource::SteamTools, None, None, false)),
         ("No date given".to_owned(), NoteTone::Neutral, true)
@@ -509,6 +519,8 @@ fn automatic_names_the_servers_order_without_hubcap() {
         listed: None,
         updated: None,
         needs_update: false,
+        retry_at: None,
+        catalog_stale: false,
     })
     .collect();
     assert_eq!(

@@ -126,8 +126,8 @@ export interface Config {
   gamelistTimeoutMs: number;
   // The depot package (manifests + key) is generated on demand upstream and can take minutes.
   depotPackageTimeoutMs: number;
-  // DepotBox generates a Lua on demand, which can take minutes. The Drydock client waits 180 s for a
-  // whole Lua request, so this plus the other providers' timeouts has to stay below that.
+  // DepotBox builds on demand. Leave time for the other providers in automatic mode.
+  depotboxPackageTimeoutMs: number;
   depotboxLuaTimeoutMs: number;
   // How long user-facing upstream files (depot packages, fix archives, magicfiles, schemas) are
   // cached on disk before being refetched, to reduce load on the upstream providers.
@@ -256,7 +256,8 @@ export function loadConfig(): Config {
     upstreamTimeoutMs: integer("UPSTREAM_TIMEOUT_MS", 30_000, 1),
     gamelistTimeoutMs: integer("GAMELIST_TIMEOUT_MS", 120_000, 1),
     depotPackageTimeoutMs: integer("DEPOT_PACKAGE_TIMEOUT_MS", 300_000, 1),
-    depotboxLuaTimeoutMs: integer("DEPOTBOX_LUA_TIMEOUT_MS", 90_000, 1),
+    depotboxPackageTimeoutMs: integer("DEPOTBOX_PACKAGE_TIMEOUT_MS", integer("DEPOT_PACKAGE_TIMEOUT_MS", 900_000, 1), 1),
+    depotboxLuaTimeoutMs: integer("DEPOTBOX_LUA_TIMEOUT_MS", 300_000, 1),
     fileCacheTtlSeconds: integer("FILE_CACHE_TTL_SECONDS", 86_400, 0),
     fileCacheMaxMb: integer("FILE_CACHE_MAX_MB", 2048, 0),
 

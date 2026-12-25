@@ -29,10 +29,10 @@ pub(in crate::ui) use drydock_core::{
     fetch_reframework_dll, fetch_windows_arch, fetch_windows_executables, fix_status,
     install_depot_manifests, install_magicfiles, install_service, installed_app_luas, is_steam_running,
     is_valid_steam_directory, launch_executables, load_cached_denuvo_appids, load_catalog_apps,
-    load_dll_files, load_manifests, missing_depot_manifests, open_directory, open_link, open_steam_uri,
-    overlay_sound_bytes, read_denuvo_appids, read_language_options, read_own_unlock, release_update_blocks,
-    remove_app_files, remove_paths, resolve_game_root, restart_steam, save_catalog_apps, save_denuvo_appids,
-    scan_crack_files, service_status, start_steam, stop_steam, toolchain_dlls, uninstall_service,
+    load_dll_files, load_manifests, open_directory, open_link, open_steam_uri, overlay_sound_bytes,
+    read_denuvo_appids, read_language_options, read_own_unlock, release_update_blocks, remove_app_files,
+    remove_paths, resolve_game_root, restart_steam, save_catalog_apps, save_denuvo_appids, scan_crack_files,
+    service_status, start_steam, stop_steam, toolchain_dlls, uninstall_service,
 };
 pub(in crate::ui) use drydock_core::{
     ExeReason, GameExe, HubcapClient, HubcapUsage, STEAM_SERVICE_SUPPORTED, exes_under, find_game_exe,
@@ -62,6 +62,7 @@ macro_rules! branded {
 mod details_views;
 mod helpers;
 mod library_views;
+mod manifest_guard;
 mod media;
 mod modals;
 mod nav;
@@ -166,15 +167,6 @@ impl RateLimiter {
 /// switches, so rapidly flipping tabs does not hammer the payload repository.
 pub(in crate::ui) const SERVICE_RECHECK_COOLDOWN: Duration = Duration::from_secs(30);
 
-/// How long the depot-manifest guard waits between routine sweeps. Long on purpose: manifests only
-/// vanish through a deliberate act (an account switch, a cleared cache, an uninstall), and Steam
-/// starting or stopping re-checks immediately anyway, so the timer is just the backstop.
-pub(in crate::ui) const MANIFEST_RECHECK_COOLDOWN: Duration = Duration::from_secs(600);
-
-/// What one depot-manifest guard sweep did: manifests restored, the apps repaired, and the app it
-/// spent its single depot fetch on (so the session does not retry that one again).
-pub(in crate::ui) type ManifestGuardSweep = (usize, Vec<u32>, Option<u32>);
-
 /// Hover text of the library button that adds the user's own unlock files.
 pub(in crate::ui) const OWN_UNLOCK_HOVER: &str = "Pick a Lua and/or depot manifests from your disk and add them to Steam. The game is \
                                 taken from the Lua (its file name or first addappid line).";
@@ -244,6 +236,8 @@ pub(in crate::ui) struct SourceRow {
     pub(in crate::ui) updated: Option<u64>,
     /// The provider's own verdict that its copy is older than the game's current build (Hubcap).
     pub(in crate::ui) needs_update: bool,
+    pub(in crate::ui) retry_at: Option<Instant>,
+    pub(in crate::ui) catalog_stale: bool,
 }
 
 /// What the picker's lookup found: the proxy's providers in the order it tries them, Hubcap when a
@@ -467,18 +461,11 @@ pub struct DrydockApp {
     /// Apps already warned about launching uncracked, so the reminder doesn't repeat on every Play
     /// click. Session-only: a fresh start reminds again, as long as the game is still uncracked.
     pub(in crate::ui) launch_warned: HashSet<u32>,
-    /// Running depot-manifest guard sweep, if any.
-    pub(in crate::ui) manifest_guard_receiver: Option<Receiver<ManifestGuardSweep>>,
-    /// Apps whose missing depot package this session already tried to fetch, successfully or not.
-    /// Session-only: a restart is a fair moment to try again, since the upstream may have finished
-    /// packaging in the meantime.
-    pub(in crate::ui) manifest_fetch_attempted: HashSet<u32>,
+    manifest_guard: Option<manifest_guard::Guard>,
+    guard_enabled: bool,
     /// Serialises the unlock writes of actions running side by side.
     pub(in crate::ui) unlock_writes: Arc<UnlockWrites>,
-    pub(in crate::ui) last_manifest_check: Option<Instant>,
-    /// Whether Steam was running at the previous guard tick — a flip means an account switch or a
-    /// client restart may just have emptied `depotcache`, which is the moment worth re-checking.
-    pub(in crate::ui) steam_was_running: bool,
+    steam_was_running: bool,
     pub(in crate::ui) selected_app: Option<u32>,
     /// The game highlighted in the Steam-style Library rail (right-hand overview shows this one).
     pub(in crate::ui) library_selected: Option<u32>,
@@ -999,10 +986,9 @@ impl DrydockApp {
             library_cache: Vec::new(),
             library_dirty: true,
             launch_warned: HashSet::new(),
-            manifest_guard_receiver: None,
-            manifest_fetch_attempted: HashSet::new(),
+            manifest_guard: None,
+            guard_enabled: run_startup_tasks && STEAM_SERVICE_SUPPORTED,
             unlock_writes: Arc::default(),
-            last_manifest_check: None,
             steam_was_running: is_steam_running(),
             selected_app: None,
             library_selected: None,
@@ -1116,6 +1102,7 @@ impl DrydockApp {
         };
         if run_startup_tasks {
             app.release_old_update_blocks();
+            app.sync_service_preferences();
             app.recompute_tags();
             // Nothing that talks to the proxy starts before the sign-in (`open_app`); first the proxy is
             // asked whether it wants one. A session saved by an earlier start comes back here, and with it
@@ -1857,6 +1844,22 @@ impl DrydockApp {
         }));
     }
 
+    /// Also runs before login so upgrading an existing installation works offline.
+    pub(in crate::ui) fn sync_service_preferences(&mut self) {
+        if STEAM_SERVICE_SUPPORTED && let Some(root) = self.steam.root.as_deref() {
+            match drydock_core::steam_service::sync_service_config(root) {
+                Ok(true) if !self.status_error => {
+                    self.status = "Steam Service configuration updated. Restart Steam to apply.".into();
+                }
+                Err(error) => {
+                    self.status = format!("Could not update Steam Service configuration: {error}");
+                    self.status_error = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Installs or updates the Steam Service: stops Steam, installs the verified package, restarts.
     pub(in crate::ui) fn install_steam_service(&mut self) {
         if !self.require_online() {
@@ -1886,6 +1889,8 @@ impl DrydockApp {
             let package = OpenSteamTool::new()
                 .and_then(|ost| ost.download_package())
                 .map_err(|error| error.to_string())?;
+            // Catch malformed local preferences before closing a running Steam client.
+            drydock_core::steam_service::validate_service_config(&root).map_err(|error| error.to_string())?;
             stop_steam(&root).map_err(|error| error.to_string())?;
             let status = install_service(&root, &package).map_err(|error| error.to_string())?;
             let note = match start_steam(&root) {
@@ -1985,13 +1990,15 @@ impl DrydockApp {
                 // active and pin exactly those GIDs. The Lua API answers for the *current* build
                 // instead, with the pins commented out — Steam then resolves a build of its own
                 // choosing and the manifests cached here are never the ones it asks for.
-                let depot = drydock_core::sources::depot_data(
+                let depot = drydock_core::sources::depot_data_with_origin(
                     &client,
                     hubcap.as_ref(),
                     app_id,
                     source,
                     &AtomicBool::new(false),
                 );
+                let origin = depot.as_ref().ok().and_then(|(_, origin)| *origin).or(source);
+                let depot = depot.map(|(data, _)| data);
                 let (file_name, bytes, manifests) = match &depot {
                     Ok(data) if data.lua.is_some() => {
                         let (name, bytes) = data.lua.clone().expect("checked above");
@@ -2030,10 +2037,22 @@ impl DrydockApp {
                         // Our own copy of both, so a later reinstall needs no network. Failing to
                         // keep it does not undo an otherwise successful add, so it is reported beside
                         // the result rather than as it.
-                        backup_note = payload_backup_note(&store, app_id, Some((&file_name, &bytes)), raw);
+                        backup_note =
+                            payload_backup_note(&store, app_id, Some((&file_name, &bytes)), raw, origin);
                         count
                     }
-                    Err(error) => Err(error),
+                    Err(error) => {
+                        if !store.has(app_id) {
+                            backup_note = payload_backup_note(
+                                &store,
+                                app_id,
+                                Some((&file_name, &bytes)),
+                                &Default::default(),
+                                origin,
+                            );
+                        }
+                        Err(error)
+                    }
                 };
                 Ok(ServiceOutcome::Added {
                     app_id,
@@ -2103,14 +2122,21 @@ impl DrydockApp {
                 let installed_names = vec![file_name.clone()];
                 let mut payload = std::collections::BTreeMap::new();
                 payload.insert(file_name.clone(), bytes.clone());
+                let package = DepotData::fetch(&client, app_id);
                 let _write = writes.write();
                 add_app_files(&root, &payload).map_err(|error| error.to_string())?;
-                // Same as the normal add. A manifest file is named after the exact depot and
-                // manifest it belongs to, so caching the provider's current build alongside a
-                // build-locked Lua can never mislead Steam — it just will not find a name it is not
-                // looking for.
-                let manifests =
-                    copy_depot_manifests_to_cache(&client, &root, &store, app_id, Some((&file_name, &bytes)));
+                let manifests = package.map_err(|e| e.to_string()).and_then(|data| {
+                    let note = payload_backup_note(
+                        &store,
+                        app_id,
+                        Some((&file_name, &bytes)),
+                        &data.raw_manifests,
+                        None,
+                    );
+                    install_depot_manifests(&root, &data.raw_manifests)
+                        .map(|count| (count, note))
+                        .map_err(|e| e.to_string())
+                });
                 Ok(ServiceOutcome::Added {
                     app_id,
                     files: installed_names,
@@ -2289,7 +2315,10 @@ impl DrydockApp {
                         // Removing an app from Steam is the user saying they are done with it, so
                         // the local copy goes too — unlike a Steam *uninstall*, which is exactly the
                         // case the store exists to survive.
-                        let _ = self.payload_store.remove(app_id);
+                        {
+                            let _lock = self.unlock_writes.write();
+                            let _ = self.payload_store.remove(app_id);
+                        }
                         self.status_error = self.persist_settings().is_err();
                         self.status = note;
                         self.fix_status_cache.clear();
@@ -2387,7 +2416,12 @@ impl DrydockApp {
                 }
                 self.fix_status_cache.clear();
                 self.library_dirty = true;
-                self.guard_depot_manifests(snapshot.steam_running);
+                if snapshot.steam_running != self.steam_was_running {
+                    self.steam_was_running = snapshot.steam_running;
+                    if let Some(guard) = &self.manifest_guard {
+                        guard.wake();
+                    }
+                }
                 let due = self
                     .last_service_check
                     .is_none_or(|at| at.elapsed() >= SERVICE_RECHECK_COOLDOWN);
@@ -2401,132 +2435,6 @@ impl DrydockApp {
                 self.dynamic_refresh_stale = false;
             }
             Err(TryRecvError::Empty) => {}
-        }
-    }
-
-    /// Keeps Steam's `depotcache` stocked for every app Drydock added.
-    ///
-    /// Steam drops an app's manifests on an account switch, a cleared cache or an uninstall and puts
-    /// nothing back, so the unlock quietly stops resolving and the user would have to press Update on
-    /// each game again. This notices instead and restores Drydock's own stored copies — no network,
-    /// no re-packaging upstream.
-    ///
-    /// Two things keep it from being a nuisance. It only looks when something plausibly changed —
-    /// Steam started or stopped — or after [`MANIFEST_RECHECK_COOLDOWN`] as a backstop. And a look is
-    /// one `metadata` call per manifest, never a read: the expensive part, pulling bytes back off
-    /// disk, happens only for the files actually gone.
-    pub(in crate::ui) fn guard_depot_manifests(&mut self, running: bool) {
-        if self.manifest_guard_receiver.is_some() {
-            return;
-        }
-        let Some(steam_root) = self.steam.root.clone() else {
-            return;
-        };
-        let flipped = running != self.steam_was_running;
-        self.steam_was_running = running;
-        let due = self
-            .last_manifest_check
-            .is_none_or(|at| at.elapsed() >= MANIFEST_RECHECK_COOLDOWN);
-        if !flipped && !due {
-            return;
-        }
-        self.last_manifest_check = Some(Instant::now());
-        // Each app with whether its manifests may come from the provider: files the user supplied
-        // themselves are never mixed with the provider's.
-        let apps: Vec<(u32, bool)> = self
-            .settings
-            .added_apps
-            .iter()
-            .map(|(app_id, state)| (*app_id, state.source != Some(UnlockSource::Own)))
-            .collect();
-        if apps.is_empty() {
-            return;
-        }
-        let store = self.payload_store.clone();
-        let fetch_attempted = self.manifest_fetch_attempted.clone();
-        let online = !self.offline_mode;
-        self.manifest_guard_receiver = Some(self.spawn_with_repaint(move || {
-            let mut restored = 0usize;
-            let mut repaired = Vec::new();
-            let mut attempted: Option<u32> = None;
-            // Apps the add never managed to store manifests for. Caching the depot package is best
-            // effort at add time — an upstream that is slow, down, or still packaging leaves the app
-            // with its unlock and nothing else, and because nothing was stored the cheap local pass
-            // below can never repair it. Those need a fetch, which is expensive, so they are only
-            // collected here and one is retried at the end.
-            let mut never_stored = Vec::new();
-            for (app_id, from_provider) in apps {
-                let index = store.manifest_index(app_id);
-                if index.is_empty() {
-                    if from_provider {
-                        never_stored.push(app_id);
-                    }
-                    continue;
-                }
-                let missing = missing_depot_manifests(&steam_root, &index);
-                if missing.is_empty() {
-                    continue;
-                }
-                // Only now is it worth reading the manifests back into memory.
-                let wanted: std::collections::BTreeMap<String, Vec<u8>> = store
-                    .load(app_id)
-                    .manifests
-                    .into_iter()
-                    .filter(|(name, _)| missing.contains(name))
-                    .collect();
-                if wanted.is_empty() {
-                    continue;
-                }
-                if let Ok(count) = install_depot_manifests(&steam_root, &wanted) {
-                    restored += count;
-                    repaired.push(app_id);
-                }
-            }
-
-            // At most one fetch per sweep, and each app only once per session: packaging a depot
-            // upstream takes seconds for a small title and minutes for a large one, so retrying the
-            // whole backlog at once would hammer a service that is most likely already struggling.
-            // The sweep interval spaces the rest out on its own.
-            if online
-                && let Some(app_id) = never_stored.into_iter().find(|id| !fetch_attempted.contains(id))
-                && let Ok(proxy) = ProxyClient::new()
-            {
-                attempted = Some(app_id);
-                if let Ok((count, _)) =
-                    copy_depot_manifests_to_cache(&proxy, &steam_root, &store, app_id, None)
-                {
-                    restored += count;
-                    repaired.push(app_id);
-                }
-            }
-            (restored, repaired, attempted)
-        }));
-    }
-
-    /// Reports a finished guard sweep — but only when it actually put something back. A sweep that
-    /// found everything in place says nothing, which is the normal case.
-    pub(in crate::ui) fn poll_manifest_guard(&mut self) {
-        let Some(receiver) = self.manifest_guard_receiver.as_ref() else {
-            return;
-        };
-        match receiver.try_recv() {
-            Ok((restored, repaired, attempted)) => {
-                self.manifest_guard_receiver = None;
-                if let Some(app_id) = attempted {
-                    self.manifest_fetch_attempted.insert(app_id);
-                }
-                if restored > 0 {
-                    self.status = format!(
-                        "Steam had dropped {restored} depot manifest(s) for {} game(s) — restored from \
-                         {product}'s copy.",
-                        repaired.len(),
-                        product = BRAND.name
-                    );
-                    self.status_error = false;
-                }
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => self.manifest_guard_receiver = None,
         }
     }
 
@@ -2964,7 +2872,6 @@ impl DrydockApp {
             || self.crack_plan_receiver.is_some()
             || self.hubcap_catalog_receiver.is_some()
             || self.hubcap_check.is_some()
-            || self.manifest_guard_receiver.is_some()
             || self
                 .download_job
                 .as_ref()

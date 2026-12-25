@@ -28,6 +28,8 @@ pub enum ManifestError {
     BadMagic(u32),
     #[error("manifest protobuf is malformed")]
     BadProtobuf,
+    #[error("manifest payload checksum mismatch")]
+    BadChecksum,
     #[error("filename could not be decrypted: {0}")]
     Filename(#[from] ChunkError),
     #[error("decrypted filename was not valid UTF-8")]
@@ -112,8 +114,9 @@ impl DepotManifest {
         }
 
         let metadata = metadata.ok_or(ManifestError::Truncated)?;
-        let (depot_id, manifest_gid, filenames_encrypted) = parse_metadata(metadata)?;
-        let mut files = parse_payload(payload.ok_or(ManifestError::Truncated)?)?;
+        let payload = payload.ok_or(ManifestError::Truncated)?;
+        let (depot_id, manifest_gid, filenames_encrypted) = parse_metadata(metadata, payload)?;
+        let mut files = parse_payload(payload)?;
 
         // Plaintext names just need their back-slashes normalized; encrypted names stay untouched
         // until `decrypt_filenames` runs.
@@ -163,18 +166,34 @@ impl DepotManifest {
 }
 
 /// Decodes the `ContentManifestMetadata` fields we use: depot_id(1), gid_manifest(2),
-/// filenames_encrypted(4).
-fn parse_metadata(bytes: &[u8]) -> Result<(u32, u64, bool), ManifestError> {
+/// filenames_encrypted(4), crc_encrypted(8) and crc_clear(9).
+fn parse_metadata(bytes: &[u8], payload: &[u8]) -> Result<(u32, u64, bool), ManifestError> {
     let mut pb = ProtoReader::new(bytes);
     let mut depot_id = 0u32;
     let mut gid = 0u64;
     let mut encrypted = false;
+    let mut checksums = [0_u32; 2];
     while let Some((field, wire)) = pb.next_field()? {
         match (field, wire) {
             (1, 0) => depot_id = u32::try_from(pb.read_varint()?).map_err(|_| ManifestError::BadProtobuf)?,
             (2, 0) => gid = pb.read_varint()?,
             (4, 0) => encrypted = pb.read_varint()? != 0,
+            (8 | 9, 0) => {
+                checksums[(field - 8) as usize] =
+                    u32::try_from(pb.read_varint()?).map_err(|_| ManifestError::BadProtobuf)?;
+            }
             _ => pb.skip(wire)?,
+        }
+    }
+    // A reserialized manifest may retain both CRCs. Only one covers the stored
+    // bytes, including their little-endian length. Older files may omit both.
+    let expected = checksums[usize::from(!encrypted)];
+    if expected != 0 {
+        let mut crc = flate2::Crc::new();
+        crc.update(&(payload.len() as u32).to_le_bytes());
+        crc.update(payload);
+        if crc.sum() != expected {
+            return Err(ManifestError::BadChecksum);
         }
     }
     Ok((depot_id, gid, encrypted))
@@ -454,6 +473,24 @@ pub(crate) mod tests {
                 uncompressed_len: 1024,
                 compressed_len: 512,
             }],
+        }
+    }
+
+    #[test]
+    fn manifest_crc_uses_the_stored_representation_and_includes_the_length() {
+        for encrypted in [false, true] {
+            let mut metadata = vec![];
+            field_varint(4, u64::from(encrypted), &mut metadata);
+            let mut crc = flate2::Crc::new();
+            crc.update(b"\x03\0\0\0abc");
+            let checksum = u64::from(crc.sum());
+            field_varint(8, if encrypted { checksum } else { 42 }, &mut metadata);
+            field_varint(9, if encrypted { 0 } else { checksum }, &mut metadata);
+            assert!(parse_metadata(&metadata, b"abc").is_ok());
+            assert!(matches!(
+                parse_metadata(&metadata, b"abd"),
+                Err(ManifestError::BadChecksum)
+            ));
         }
     }
 

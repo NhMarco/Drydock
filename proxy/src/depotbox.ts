@@ -78,7 +78,7 @@ export class DepotBoxClient implements GamelistSource, LuaSource {
   async downloadDepotPackage(appid: string): Promise<RawStream> {
     const response = await this.fetchWithTimeout(
       `${this.config.depotboxBase}/api/direct-download?appid=${encodeURIComponent(appid)}`,
-      this.config.depotPackageTimeoutMs,
+      this.config.depotboxPackageTimeoutMs,
     );
     if (!response.ok || !response.body) {
       await releaseResponse(response);

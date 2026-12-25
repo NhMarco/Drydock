@@ -2,6 +2,7 @@
 //! supplies. Independent of egui rendering.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use drydock_core::{AppPayloadStore, OwnUnlock, add_app_files, install_depot_manifests};
@@ -12,11 +13,24 @@ use drydock_core::{AppPayloadStore, OwnUnlock, add_app_files, install_depot_mani
 #[derive(Default)]
 pub(crate) struct UnlockWrites {
     writes: Mutex<()>,
+    revision: AtomicU64,
 }
 
 impl UnlockWrites {
     pub(crate) fn write(&self) -> MutexGuard<'_, ()> {
-        self.writes.lock().unwrap_or_else(PoisonError::into_inner)
+        let lock = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        self.revision.fetch_add(1, Ordering::AcqRel);
+        lock
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    /// Recheck after acquiring the lock: a manual change may have completed during a fetch.
+    pub(crate) fn guard_write(&self, revision: u64) -> Option<MutexGuard<'_, ()>> {
+        let lock = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
+        (self.revision() == revision).then_some(lock)
     }
 }
 
@@ -46,10 +60,11 @@ pub(crate) fn install_own_unlock(
         .clone()
         .or_else(|| stored.lua.take().map(|(_, bytes)| bytes));
     stored.manifests.extend(unlock.manifests.clone());
-    let backup = match store.save(
+    let backup = match store.save_merged(
         unlock.app_id,
         lua.as_deref().map(|bytes| (lua_name.as_str(), bytes)),
         &stored.manifests,
+        &unlock.manifests,
     ) {
         Ok(()) => String::new(),
         Err(error) => format!(

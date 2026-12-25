@@ -22,6 +22,9 @@ interface MergedGamelistCapable extends GamelistSource {
 
 const gzipAsync = promisify(gzip);
 const gunzipAsync = promisify(gunzip);
+const catalogTypes = new Map(
+  ["DLC", "Demo", "Tool", "Application", "Mod", "Music"].map((kind) => [kind.toLowerCase(), kind]),
+);
 
 // Until the very first snapshot lands, retry this often (e.g. upstream briefly down at boot)
 // instead of waiting a full refresh interval; afterwards the normal hourly cadence applies.
@@ -31,12 +34,6 @@ interface CompactApp {
   appid: number;
   name: string;
   tags: string[];
-}
-
-interface RawApp {
-  appid?: unknown;
-  name?: unknown;
-  tags?: unknown;
 }
 
 export interface GamelistSnapshot {
@@ -219,16 +216,17 @@ export function compactGamelist(raw: string, filterNsfw: boolean): CompactApp[] 
   const parsed = JSON.parse(raw) as { games?: unknown };
   const games = parsed.games;
   if (!Array.isArray(games)) throw new Error("Upstream gamelist did not contain a 'games' array.");
-  return compactEntries(games as RawApp[], filterNsfw);
+  return compactEntries(games as RawGame[], filterNsfw);
 }
 
 // Keeps only the fields the app needs. Upstream tags are prefixed (`tag:action`, `nsfw:gore`); we
 // strip the `tag:` prefix for clean genre tags, drop the `nsfw:` markers, and — when `filterNsfw` is
 // set — omit any entry that carried an NSFW marker. Anything malformed is skipped rather than failing
 // the whole refresh.
-export function compactEntries(games: RawApp[], filterNsfw: boolean): CompactApp[] {
+export function compactEntries(games: RawGame[], filterNsfw: boolean): CompactApp[] {
   const result: CompactApp[] = [];
   for (const entry of games) {
+    if (!entry) continue;
     const appid = typeof entry.appid === "number" ? entry.appid : Number.parseInt(String(entry.appid), 10);
     if (!Number.isInteger(appid) || appid <= 0) continue;
     const name = typeof entry.name === "string" ? entry.name : "";
@@ -241,6 +239,10 @@ export function compactEntries(games: RawApp[], filterNsfw: boolean): CompactApp
       .filter((t) => !t.toLowerCase().startsWith("nsfw:"))
       .map((t) => (t.toLowerCase().startsWith("tag:") ? t.slice("tag:".length) : t));
 
+    const kind = typeof entry.kind === "string" ? catalogTypes.get(entry.kind.trim().toLowerCase()) : undefined;
+    if (kind && !tags.some((tag) => tag.toLowerCase() === kind.toLowerCase())) {
+      tags.push(kind);
+    }
     result.push({ appid, name, tags });
   }
   return result;

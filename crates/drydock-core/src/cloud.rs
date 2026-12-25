@@ -1,7 +1,7 @@
 //! CloudRedirect integration ("Steam Cloud" for lua games).
 //!
 //! CloudRedirect ([`Selectively11/CloudRedirect`]) ships a `cloud_redirect.dll` that the
-//! OST/SteamTools payload's code cave loads automatically when it sits next to `steam.exe`. The
+//! Steam Service loads only when explicitly enabled in its TOML configuration. The
 //! DLL self-initializes on Steam start and reads its provider configuration from
 //! `%APPDATA%\CloudRedirect\config.json` (per-user). So — unlike the official WPF companion, which
 //! also handles Google Drive / OneDrive OAuth — Drydock only has to:
@@ -222,6 +222,46 @@ pub fn current_provider() -> Option<CloudProvider> {
     }
 }
 
+/// A DLL alone or an unrelated companion app's settings don't opt the user in.
+/// The provider marker is saved atomically alongside the user's explicit choice.
+pub(crate) fn redirect_ready(root: &Path, dir: &Path) -> bool {
+    if !fs::symlink_metadata(dll_path(root))
+        .is_ok_and(|m| m.is_file() && (MIN_DLL_BYTES..=MAX_DLL_BYTES).contains(&m.len()))
+    {
+        return false;
+    }
+    let Some(doc) = fs::read(dir.join("config.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+    else {
+        return false;
+    };
+    let Some(provider) = doc["provider"].as_str() else {
+        return false;
+    };
+    if doc["drydock_provider"].as_str() != Some(provider) {
+        return false;
+    }
+    match provider {
+        "local" => doc["token_path"].is_string(), // Empty selects the local default.
+        "folder" => doc["sync_path"]
+            .as_str()
+            .is_some_and(|path| !path.trim().is_empty()),
+        "r2" | "s3" | "gdrive" | "onedrive" => {
+            let filename = match provider {
+                "r2" => "r2_credentials.json",
+                "s3" => "s3_credentials.json",
+                "gdrive" => "google_tokens.json",
+                _ => "onedrive_tokens.json",
+            };
+            let path = dir.join(filename);
+            doc["token_path"].as_str().map(Path::new) == Some(path.as_path())
+                && fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+        }
+        _ => false,
+    }
+}
+
 /// Persist `config.json` (and an S3/R2 credentials file) so the DLL picks up the provider. Existing
 /// unrelated keys in `config.json` and other providers' `token_paths` entries are preserved.
 pub fn write_settings(settings: &CloudSettings) -> Result<(), CloudError> {
@@ -230,6 +270,20 @@ pub fn write_settings(settings: &CloudSettings) -> Result<(), CloudError> {
 }
 
 fn write_settings_to(dir: &Path, settings: &CloudSettings) -> Result<(), CloudError> {
+    match settings {
+        CloudSettings::Folder { path } if path.trim().is_empty() => {
+            return Err(CloudError::IncompleteSettings);
+        }
+        CloudSettings::S3(creds) | CloudSettings::R2(creds)
+            if creds.bucket.trim().is_empty()
+                || creds.access_key_id.trim().is_empty()
+                || creds.secret_access_key.trim().is_empty()
+                || (settings.provider() == CloudProvider::R2 && creds.account_id.trim().is_empty()) =>
+        {
+            return Err(CloudError::IncompleteSettings);
+        }
+        _ => {}
+    }
     fs::create_dir_all(dir)?;
     let config_path = dir.join("config.json");
 
@@ -248,6 +302,7 @@ fn write_settings_to(dir: &Path, settings: &CloudSettings) -> Result<(), CloudEr
     document.remove("token_path");
 
     let provider = settings.provider();
+    document.insert("drydock_provider".into(), provider.config_key().into());
     document.insert(
         "provider".to_owned(),
         serde_json::Value::String(provider.config_key().to_owned()),
@@ -556,6 +611,8 @@ struct GitHubAsset {
 
 #[derive(Debug, thiserror::Error)]
 pub enum CloudError {
+    #[error("Fill in the sync folder or the required cloud account and bucket details before saving.")]
+    IncompleteSettings,
     #[error("%APPDATA% could not be resolved for the CloudRedirect config directory")]
     NoConfigDir,
     #[error("the release is missing the expected CloudRedirect asset")]
@@ -1184,6 +1241,42 @@ pub(crate) fn url_decode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redirect_requires_an_explicit_saved_choice_and_installed_dll() {
+        let dir = tempfile::tempdir().unwrap();
+        let steam = tempfile::tempdir().unwrap();
+        let ready = || redirect_ready(steam.path(), dir.path());
+        deploy_dll(steam.path(), &vec![0; MIN_DLL_BYTES as usize]).unwrap();
+        assert!(!ready());
+        let config = dir.path().join("config.json");
+        fs::write(&config, r#"{"provider":"folder","sync_path":"external"}"#).unwrap();
+        assert!(!ready());
+        assert!(write_settings_to(dir.path(), &CloudSettings::Folder { path: " ".into() }).is_err());
+        assert!(write_settings_to(dir.path(), &CloudSettings::S3(Default::default())).is_err());
+        assert!(!ready());
+        write_settings_to(dir.path(), &CloudSettings::Folder { path: "saved".into() }).unwrap();
+        assert!(ready());
+        remove_dll(steam.path()).unwrap();
+        assert!(!ready());
+        deploy_dll(steam.path(), &vec![0; MIN_DLL_BYTES as usize]).unwrap();
+        assert!(ready());
+        write_settings_to(dir.path(), &CloudSettings::LocalOnly { path: String::new() }).unwrap();
+        assert!(ready());
+        let token_path = dir.path().join("google_tokens.json");
+        CloudAuthorization {
+            provider: CloudProvider::GoogleDrive,
+            token_path: token_path.clone(),
+            token_json: "sample".into(),
+        }
+        .save_and_configure()
+        .unwrap();
+        assert!(ready());
+        fs::remove_file(token_path).unwrap();
+        assert!(!ready());
+        fs::write(config, b"{").unwrap();
+        assert!(!ready());
+    }
 
     #[test]
     fn failed_account_switch_preserves_credentials_and_config() {

@@ -19,7 +19,7 @@ use crate::version::user_agent;
 const MAXIMUM_APPINFO_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Fetches an app's public `app_info` document from the SteamCMD.net mirror.
-fn fetch_app_info(app_id: u32) -> Result<serde_json::Value, SteamAppInfoError> {
+pub(crate) fn fetch_app_info(app_id: u32) -> Result<serde_json::Value, SteamAppInfoError> {
     if app_id == 0 {
         return Err(SteamAppInfoError::InvalidAppId);
     }

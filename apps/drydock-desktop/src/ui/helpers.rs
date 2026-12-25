@@ -2,13 +2,31 @@ use super::*;
 
 /// The line under a source in the picker, its tone, and whether it can be picked at all.
 pub(in crate::ui) fn source_note(row: &SourceRow, steam_build: Option<u64>) -> (String, NoteTone, bool) {
+    if let Some(wait) = row
+        .retry_at
+        .and_then(|retry| retry.checked_duration_since(Instant::now()))
+    {
+        let seconds = wait.as_millis().div_ceil(1000).max(1);
+        return (
+            format!("Rate limited — retry in {seconds}s"),
+            NoteTone::Outdated,
+            false,
+        );
+    }
+    if row.catalog_stale {
+        return (
+            "Catalog refresh failed — availability uncertain".into(),
+            NoteTone::Outdated,
+            true,
+        );
+    }
     if row.listed == Some(false) {
         return ("Not available for this game".to_owned(), NoteTone::Neutral, false);
     }
     if row.source == DepotSource::DepotBox {
         return (
-            "Built on request — always the current build".to_owned(),
-            NoteTone::Current,
+            "Built on request — no build date given".to_owned(),
+            NoteTone::Neutral,
             true,
         );
     }
@@ -69,6 +87,10 @@ pub(in crate::ui) fn source_report(app_id: u32, hubcap_key: Option<String>) -> S
                 listed: source.listed,
                 updated: source.updated,
                 needs_update: false,
+                retry_at: source
+                    .retry_after_seconds
+                    .map(|s| Instant::now() + Duration::from_secs(s.min(900))),
+                catalog_stale: source.catalog_stale,
             })
         })),
         Err(error) => problems.push(format!(
@@ -82,6 +104,8 @@ pub(in crate::ui) fn source_report(app_id: u32, hubcap_key: Option<String>) -> S
                 listed: Some(status.available),
                 updated: status.updated,
                 needs_update: status.needs_update,
+                retry_at: None,
+                catalog_stale: false,
             }),
             Err(error) => {
                 rows.push(SourceRow {
@@ -89,6 +113,8 @@ pub(in crate::ui) fn source_report(app_id: u32, hubcap_key: Option<String>) -> S
                     listed: None,
                     updated: None,
                     needs_update: false,
+                    retry_at: None,
+                    catalog_stale: false,
                 });
                 problems.push(format!("Hubcap Manifest: {error}"));
             }
@@ -1049,46 +1075,6 @@ pub(in crate::ui) fn refresh_marker_is_current(path: &Path, expected: &str, maxi
             .is_some_and(|age| age <= maximum_age)
 }
 
-/// Fetches the app's depot package and copies its manifests into `<steam>/depotcache`.
-///
-/// Runs after the unlock Lua is in place, on the same background thread. Deliberately **best
-/// effort**: the Lua alone is what unlocks the app, so a depot package that is slow, unavailable or
-/// still being built upstream must not undo an otherwise successful add. The outcome is folded into
-/// the status note instead.
-///
-/// Note that this is the slow half of the operation — the upstream packages a depot on demand, which
-/// takes seconds for a small title and minutes for a large one.
-/// Also writes the payload to Drydock's own store, so a later install can restore it without the
-/// network — see [`drydock_core::app_payloads`]. Steam deletes an app's manifests when it is
-/// uninstalled, so this local copy is the only one that survives. Returns the number of manifests
-/// installed and the [`payload_backup_note`] for the status line.
-pub(in crate::ui) fn copy_depot_manifests_to_cache(
-    proxy: &ProxyClient,
-    steam_root: &Path,
-    store: &AppPayloadStore,
-    app_id: u32,
-    lua: Option<(&str, &[u8])>,
-) -> Result<(usize, String), String> {
-    let data = DepotData::fetch(proxy, app_id).map_err(|error| error.to_string())?;
-    let installed =
-        install_depot_manifests(steam_root, &data.raw_manifests).map_err(|error| error.to_string())?;
-    // Without a Lua of its own the stored one is kept: saving replaces the app's whole stored copy.
-    let stored_lua = if lua.is_none() {
-        store.stored_lua(app_id)
-    } else {
-        None
-    };
-    let lua = lua.or(stored_lua
-        .as_ref()
-        .map(|(name, bytes)| (name.as_str(), bytes.as_slice())));
-    // Keeping our own copy is the point of the exercise, but failing to would not undo a successful
-    // add — the next install just falls back to fetching.
-    Ok((
-        installed,
-        payload_backup_note(store, app_id, lua, &data.raw_manifests),
-    ))
-}
-
 /// Keeps Drydock's own copy of an app's payload. Steam already has the files, so a failure is not an
 /// error of the add: it comes back as a sentence to append to the status note (empty on success).
 pub(in crate::ui) fn payload_backup_note(
@@ -1096,8 +1082,9 @@ pub(in crate::ui) fn payload_backup_note(
     app_id: u32,
     lua: Option<(&str, &[u8])>,
     manifests: &std::collections::BTreeMap<String, Vec<u8>>,
+    source: Option<DepotSource>,
 ) -> String {
-    match store.save(app_id, lua, manifests) {
+    match store.save_from(app_id, lua, manifests, source) {
         Ok(()) => String::new(),
         Err(error) => format!(
             " {product} could not keep its own copy ({error}), so reinstalling it will need the network.",
@@ -1116,19 +1103,29 @@ pub(in crate::ui) fn restore_payload_into_steam(
     steam_root: &Path,
     app_id: u32,
 ) -> Result<(bool, usize), String> {
-    let payload = store.load(app_id);
-    if payload.is_empty() {
-        return Ok((false, 0));
-    }
+    let report = store
+        .check_manifests(
+            steam_root,
+            app_id,
+            drydock_core::app_payloads::guard::Verify::All,
+            None,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
     let mut lua_restored = false;
-    if let Some((name, bytes)) = &payload.lua {
+    if let Some((name, bytes)) = &store.stored_lua(app_id) {
         let mut files = std::collections::BTreeMap::new();
         files.insert(name.clone(), bytes.clone());
         add_app_files(steam_root, &files).map_err(|error| error.to_string())?;
         lua_restored = true;
     }
-    let manifests =
-        install_depot_manifests(steam_root, &payload.manifests).map_err(|error| error.to_string())?;
+    if !report.missing.is_empty() || !report.errors.is_empty() {
+        return Err(format!(
+            "{} manifest(s) missing or damaged",
+            report.missing.len() + report.errors.len()
+        ));
+    }
+    let manifests = report.restored;
     Ok((lua_restored, manifests))
 }
 

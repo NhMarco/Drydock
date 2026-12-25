@@ -1,13 +1,13 @@
 //! Fetches the "Steam Service" (OST) DLLs from the public **BetterSteamTools** GitHub releases
 //! (`madoiscool/BetterSteamTools`) instead of the private MFB repo. The latest release ships an
 //! `OpenSteamTool-<ver>-Release.zip` whose three DLLs — `dwmapi.dll`, `xinput1_4.dll` and
-//! `OpenSteamTool.dll` — are copied into the Steam root (per the project's README), together with an
-//! `opensteamtool.toml` that points OST's Lua loader at Drydock' `config/stplug-in` folder. This is the
+//! `OpenSteamTool.dll` — are copied into the Steam root. Local configuration is merged separately
+//! at install time and never becomes part of the shared release cache. This is the
 //! account-free, public equivalent of the CloudRedirect downloader in [`crate::cloud`].
 //!
 //! The zip is downloaded and unpacked **in memory** (nothing is written to disk here, so antivirus
 //! can't quarantine an intermediate file); the resulting [`SteamServicePackage`] is handed to the
-//! unchanged [`crate::steam_service::install_service`], and a matching [`SteamServiceManifest`]
+//! [`crate::steam_service::install_service`], and a matching [`SteamServiceManifest`]
 //! (with per-file Git-blob SHAs) drives [`crate::steam_service::service_status`]. A small
 //! process-wide cache keyed by release tag means a status refresh only re-downloads the ~1 MB zip
 //! when the upstream version actually changes.
@@ -27,13 +27,6 @@ use crate::version::user_agent;
 const OST_REPOSITORY: &str = "madoiscool/BetterSteamTools";
 /// Guard against a pathologically large release asset.
 const MAX_ZIP_BYTES: u64 = 64 * 1024 * 1024;
-
-/// OpenSteamTool's config file, written into the Steam root beside the DLLs. It points OST's Lua
-/// loader at `config/stplug-in` — the folder Drydock installs per-app unlock Lua into (`add_app_files`)
-/// — instead of OST's default `config/lua`, so games added through Drydock are picked up. Shipped as a
-/// managed payload file so it is installed, SHA-verified and removed alongside the DLLs.
-const OPENSTEAMTOOL_TOML_NAME: &str = "opensteamtool.toml";
-const OPENSTEAMTOOL_TOML: &str = "[lua]\npaths = [\"config/stplug-in\"]\n";
 
 /// Caches the last successfully unpacked release by tag, so a status refresh that finds the same
 /// upstream version reuses the DLL bytes instead of downloading the zip again.
@@ -100,15 +93,10 @@ impl OpenSteamTool {
 
         let asset = release.release_zip_url().ok_or(OstError::AssetMissing)?;
         let zip_bytes = self.get_bytes(&asset)?;
-        let mut files = extract_dlls(&zip_bytes)?;
+        let files = extract_dlls(&zip_bytes)?;
         if files.is_empty() {
             return Err(OstError::NoDlls);
         }
-        // Ship OST's config alongside the DLLs so its Lua loader reads Drydock' `config/stplug-in`.
-        files.insert(
-            OPENSTEAMTOOL_TOML_NAME.to_owned(),
-            OPENSTEAMTOOL_TOML.as_bytes().to_vec(),
-        );
         let package = SteamServicePackage {
             version: release.tag_name.clone(),
             files,

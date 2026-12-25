@@ -27,6 +27,7 @@ rfd.workspace = true
 # Stable disk-cache keys for the image loader (DefaultHasher is not stable across Rust releases).
 sha2.workspace = true
 drydock-core = { path = "../../crates/drydock-core" }
+notify = { version = "9.0.1", default-features = false, features = ["macos_fsevent"] }
 
 [dev-dependencies]
 tempfile = "3.27"

@@ -108,7 +108,7 @@ test("deadline aborts body after headers have arrived", { timeout: 5000 }, async
 test("a depot package that stalls mid-body fails as a timeout", { timeout: 5000 }, async () => {
   const { server, base } = await stallingServer("PK");
   try {
-    const client = new DepotBoxClient({depotboxBase:base,depotboxApiKey:"test",depotPackageTimeoutMs:150} as Config);
+    const client = new DepotBoxClient({depotboxBase:base,depotboxApiKey:"test",depotboxPackageTimeoutMs:150} as Config);
     const raw = await client.downloadDepotPackage("1");
     const sink = new Writable({ write(_chunk, _encoding, done) { done(); } });
     await assert.rejects(pipeline(raw.stream, sink), timedOut);

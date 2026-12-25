@@ -72,6 +72,9 @@ pub struct ProxySource {
     pub listed: Option<bool>,
     /// When it last updated the app's unlock, in Unix seconds, where its list says so.
     pub updated: Option<u64>,
+    pub retry_after_seconds: Option<u64>,
+    #[serde(default)]
+    pub catalog_stale: bool,
 }
 
 fn from_hubcap(error: HubcapError) -> DepotDownloadError {
@@ -90,6 +93,16 @@ pub fn depot_data(
     source: Option<DepotSource>,
     cancel: &AtomicBool,
 ) -> Result<DepotData, DepotDownloadError> {
+    depot_data_with_origin(proxy, hubcap, app_id, source, cancel).map(|(data, _)| data)
+}
+
+pub fn depot_data_with_origin(
+    proxy: &ProxyClient,
+    hubcap: Option<&HubcapClient>,
+    app_id: u32,
+    source: Option<DepotSource>,
+    cancel: &AtomicBool,
+) -> Result<(DepotData, Option<DepotSource>), DepotDownloadError> {
     match source {
         Some(DepotSource::Hubcap) => {
             let hubcap = hubcap.ok_or_else(|| {
@@ -100,16 +113,16 @@ pub fn depot_data(
             if let Some((_, lua)) = data.lua.as_mut() {
                 *lua = clean_lua(&String::from_utf8_lossy(lua), Some(app_id)).into_bytes();
             }
-            Ok(data)
+            Ok((data, source))
         }
         other => {
-            let package = proxy
-                .depot_package_from(app_id, other.map(DepotSource::key), cancel)
+            let (package, origin) = proxy
+                .depot_package_with_origin(app_id, other.map(DepotSource::key), cancel)
                 .map_err(|error| match error {
                     ProxyError::Cancelled => DepotDownloadError::Cancelled,
                     other => DepotDownloadError::Proxy(other),
                 })?;
-            DepotData::parse_package(app_id, package)
+            DepotData::parse_package(app_id, package).map(|data| (data, origin))
         }
     }
 }

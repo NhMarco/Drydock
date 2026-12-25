@@ -73,6 +73,30 @@ To use **Add to Steam**, install the **Steam Service** from Settings first. The 
 page walks through activation and fixes. These features depend on the game's available files;
 the emulator tools use Windows binaries.
 
+On Windows, Drydock handles Steam Service updates and disables the service's own updater and
+automatic data contributions. It keeps your other preferences in `opensteamtool.toml` during
+updates and repairs. Restart Steam after Drydock changes the configuration.
+
+CloudRedirect starts disabled. In builds with a **Cloud** tab, install CloudRedirect and save
+your provider in Drydock to enable it. If you set up sync in an earlier version, save the
+provider again or sign in once. Removing the CloudRedirect DLL disables redirection.
+
+While Drydock is running on Windows, it listens for file changes in Steam's depot cache and
+Drydock's backups. It checks the affected app immediately, including same-size changes.
+A five-second scan of names and sizes catches missed events. If the watcher cannot start,
+Drydock retries every half second. It also checks all SHA-256 fingerprints every ten minutes.
+Repairs work offline while one good copy remains. A file can briefly be missing or locked
+before the repair finishes. Older backups are indexed in place. If two older copies disagree
+and neither can be identified as the original, Drydock keeps both.
+
+When online, Drydock also compares provider-managed backups with the public Windows depot
+list from SteamCMD.net. It can recover missing manifests for the same build from available
+proxy sources. Once Drydock has recorded a file's SHA-256 fingerprint, it requires the
+same bytes for recovery, even when another provider uses the same manifest ID.
+It preserves manually supplied files and pinned builds and leaves Hubcap
+downloads to you. Failed requests retry after one minute, doubling up to an hour. Closing
+Drydock stops monitoring. Clearing Drydock's cache leaves backups intact.
+
 On Linux, **Add to Steam** is not available: Steam on Linux does not load the Steam Service, so
 download games in Drydock instead. Local Windows games launch through Wine, which must be installed
 separately. **Settings → Windows games on Linux** lets you select a Wine executable; leaving it blank

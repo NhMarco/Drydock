@@ -25,6 +25,34 @@ use crate::mfb::{
 };
 use crate::steam::is_valid_steam_directory;
 
+mod configuration;
+use configuration::{is_config, is_ost};
+
+// A cloud sign-in can finish while the service is being installed on another thread.
+static SERVICE_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Check that a local configuration can be safely merged before shutting down Steam.
+pub fn validate_service_config(root: &Path) -> Result<(), ServiceError> {
+    configuration::merged(root).map(|_| ())
+}
+
+/// Migrate only a service previously installed by Drydock, even when the proxy is offline.
+pub fn sync_service_config(root: &Path) -> Result<bool, ServiceError> {
+    let _guard = SERVICE_WRITE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !read_installed_file_names(root).iter().any(|name| is_ost(name)) {
+        return Ok(false);
+    }
+    ensure_steam_directory(root)?;
+    let Some(bytes) = configuration::merged(root)? else {
+        return Ok(false);
+    };
+    let files = BTreeMap::from([(configuration::NAME.to_owned(), bytes)]);
+    install_files_transactionally(root, &files, &[], None::<fn() -> Result<(), ServiceError>>)?;
+    Ok(true)
+}
+
 const MARKER_NAME: &str = ".drydock-service.json";
 const LEGACY_MARKER_NAME: &str = ".closedsteamloader-service.json";
 const PLUGIN_SUBDIR: [&str; 2] = ["config", "stplug-in"];
@@ -129,7 +157,7 @@ fn remove_legacy_service_install(steam_directory: &Path, current_files: &BTreeMa
     for name in dedup_ignore_case(&names) {
         let safe = file_name_of(&name);
         // Never delete per-app Lua unlocks — those belong in this folder.
-        if safe.is_empty() || safe.to_ascii_lowercase().ends_with(".lua") {
+        if safe.is_empty() || is_config(safe) || safe.to_ascii_lowercase().ends_with(".lua") {
             continue;
         }
         let _ = fs::remove_file(legacy.join(safe));
@@ -149,6 +177,9 @@ pub fn service_status(steam_directory: &Path, manifest: &SteamServiceManifest) -
     }
 
     let files_current = manifest.files.iter().all(|file| {
+        if is_config(file.file_name()) {
+            return true;
+        }
         let path = service_directory(steam_directory).join(file.file_name());
         fs::read(&path)
             .map(|content| matches_git_blob_sha(&content, &file.sha))
@@ -174,6 +205,18 @@ pub fn service_status(steam_directory: &Path, manifest: &SteamServiceManifest) -
             "Steam Service files are missing, changed, or incomplete.",
         );
     }
+    if manifest.files.iter().any(|file| is_ost(file.file_name())) {
+        match configuration::merged(steam_directory) {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                return SteamServiceStatus::new(
+                    SteamServiceState::Error,
+                    "Steam Service settings need repair. Other configuration will be preserved.",
+                );
+            }
+            Err(error) => return SteamServiceStatus::new(SteamServiceState::Error, error.to_string()),
+        }
+    }
     SteamServiceStatus::new(SteamServiceState::Current, "Steam Service is current.")
 }
 
@@ -182,6 +225,9 @@ pub fn install_service(
     steam_directory: &Path,
     package: &SteamServicePackage,
 ) -> Result<SteamServiceStatus, ServiceError> {
+    let _guard = SERVICE_WRITE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     ensure_steam_directory(steam_directory)?;
     for (name, content) in &package.files {
         if content.is_empty() {
@@ -206,11 +252,12 @@ pub fn install_service(
             .iter()
             .map(|name| (*name).to_owned()),
     );
-    obsolete.retain(|name| !package.files.contains_key(name));
+    obsolete.retain(|name| !is_config(name) && !package.files.contains_key(name));
 
     let previous_marker = fs::read(&marker_path).ok();
 
     let mut ordered_names: Vec<String> = package.files.keys().cloned().collect();
+    ordered_names.retain(|name| !is_config(name));
     ordered_names.sort_by_key(|name| name.to_ascii_lowercase());
     let marker = Marker {
         version: package.version.clone(),
@@ -228,7 +275,15 @@ pub fn install_service(
         }
     };
 
-    let result = install_files_transactionally(&target_directory, &package.files, &obsolete, Some(commit));
+    // Keep configuration out of the binary manifest, but commit it in the same rollback scope.
+    let mut files = package.files.clone();
+    files.retain(|name, _| !is_config(name));
+    if package.files.keys().any(|name| is_ost(name))
+        && let Some(bytes) = configuration::merged(steam_directory)?
+    {
+        files.insert(configuration::NAME.to_owned(), bytes);
+    }
+    let result = install_files_transactionally(&target_directory, &files, &obsolete, Some(commit));
     if result.is_err() {
         // Restore the marker to its previous content so status reporting stays truthful.
         match &previous_marker {
@@ -256,6 +311,9 @@ pub fn install_service(
 /// Uses the recorded marker to know which files to delete and also clears the known
 /// obsolete file names. Returns a `NotInstalled` status on success.
 pub fn uninstall_service(steam_directory: &Path) -> Result<SteamServiceStatus, ServiceError> {
+    let _guard = SERVICE_WRITE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     ensure_steam_directory(steam_directory)?;
     let plugin = service_directory(steam_directory);
     if !plugin.is_dir() {
@@ -266,6 +324,8 @@ pub fn uninstall_service(steam_directory: &Path) -> Result<SteamServiceStatus, S
     }
 
     let mut names: Vec<String> = read_installed_file_names(steam_directory);
+    // Older markers listed user configuration as a removable package file.
+    names.retain(|name| !is_config(name));
     names.extend(
         OBSOLETE_STEAM_SERVICE_FILE_NAMES
             .iter()
@@ -719,6 +779,10 @@ impl Drop for TempTransaction {
 
 #[derive(Debug, Error)]
 pub enum ServiceError {
+    #[error(
+        "Cannot safely update opensteamtool.toml ({0}). Check the file and retry. The original was kept."
+    )]
+    InvalidConfiguration(String),
     #[error("The selected folder is not a Steam folder because steam.exe is missing.")]
     NotSteamDirectory,
     #[error("{0} is empty. Installation was cancelled.")]
@@ -822,6 +886,180 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn service_migrates_old_settings_and_preserves_them_on_update_and_repair() {
+        let steam = fake_steam_dir();
+        let root = steam.path();
+        let config = root.join(configuration::NAME);
+        let old = "[lua]\npaths = ['custom']\n# user preference\n[log]\nlevel = 'warn'\n";
+        fs::write(&config, old).unwrap();
+        assert!(!sync_service_config(root).unwrap());
+        assert_eq!(fs::read_to_string(&config).unwrap(), old);
+
+        let package = make_package(
+            "1",
+            &[
+                ("OpenSteamTool.dll", b"MZold"),
+                ("opensteamtool.toml", b"[lua]\npaths=[]"),
+            ],
+        );
+        let manifest = manifest_for("1", &package);
+        install_service(root, &package).unwrap();
+        let first = fs::read_to_string(&config).unwrap();
+        assert!(first.contains("paths = ['custom']") && first.contains("# user preference"));
+        let parsed = first.parse::<toml_edit::DocumentMut>().unwrap();
+        for section in ["donate", "update", "cloud"] {
+            assert_eq!(parsed[section]["enabled"].as_bool(), Some(false));
+        }
+        let customized = first.replace("'warn'", "'error'");
+        fs::write(&config, &customized).unwrap();
+        assert_eq!(service_status(root, &manifest).state, SteamServiceState::Current);
+        let newer = make_package("2", &[("OpenSteamTool.dll", b"MZnew")]);
+        install_service(root, &newer).unwrap();
+        install_service(root, &newer).unwrap();
+        assert_eq!(fs::read_to_string(&config).unwrap(), customized);
+        fs::write(root.join("OpenSteamTool.dll"), b"MZbroken").unwrap();
+        assert_eq!(
+            service_status(root, &manifest_for("2", &newer)).state,
+            SteamServiceState::Error
+        );
+        install_service(root, &newer).unwrap();
+        fs::write(&config, old).unwrap();
+        assert!(sync_service_config(root).unwrap());
+        assert!(!sync_service_config(root).unwrap());
+        assert_eq!(fs::read_to_string(&config).unwrap(), first);
+        // A pre-upgrade marker can still list the TOML as managed.
+        fs::write(
+            root.join(MARKER_NAME),
+            r#"{"Version":"2","Files":["OpenSteamTool.dll","opensteamtool.toml"]}"#,
+        )
+        .unwrap();
+        uninstall_service(root).unwrap();
+        assert_eq!(fs::read_to_string(config).unwrap(), first);
+        assert!(!root.join("OpenSteamTool.dll").exists());
+    }
+
+    // v1.0.1 tracked the TOML as a release file and only configured the Lua path.
+    fn legacy_service_installation() -> tempfile::TempDir {
+        let steam = fake_steam_dir();
+        let root = steam.path();
+        fs::write(
+            root.join(MARKER_NAME),
+            br#"{"Version":"v1.0.1","Files":["dwmapi.dll","OpenSteamTool.dll","opensteamtool.toml","xinput1_4.dll"]}"#,
+        )
+        .unwrap();
+        for dll in ["dwmapi.dll", "OpenSteamTool.dll", "xinput1_4.dll"] {
+            fs::write(root.join(dll), b"MZprevious").unwrap();
+        }
+        fs::write(
+            root.join(configuration::NAME),
+            "[lua]\npaths = [\"config/stplug-in\"]\n",
+        )
+        .unwrap();
+        steam
+    }
+
+    fn assert_migrated_settings(root: &Path) {
+        let text = fs::read_to_string(root.join(configuration::NAME)).unwrap();
+        assert!(text.starts_with("[lua]\npaths = [\"config/stplug-in\"]\n"));
+        let doc = text.parse::<toml_edit::DocumentMut>().unwrap();
+        for section in ["update", "donate", "cloud"] {
+            assert_eq!(doc[section]["enabled"].as_bool(), Some(false));
+        }
+        assert!(!sync_service_config(root).unwrap());
+    }
+
+    #[test]
+    fn service_migrates_v101_at_startup_without_downloading_an_update() {
+        let steam = legacy_service_installation();
+        let root = steam.path();
+        assert!(sync_service_config(root).unwrap());
+        assert_migrated_settings(root);
+        assert_eq!(read_installed_version(root), "v1.0.1");
+    }
+
+    #[test]
+    #[ignore = "downloads the current BetterSteamTools release into a temporary test installation"]
+    fn live_service_update_reconciles_existing_configuration() {
+        let steam = legacy_service_installation();
+        let root = steam.path();
+        let config = root.join(configuration::NAME);
+        let custom =
+            "# keep these preferences\n[lua]\npaths = ['custom-path']\n[remote]\nurl_template='custom'\n";
+        let unmanaged =
+            format!("{custom}[donate]\nenabled=true\n[update]\nenabled=true\n[cloud]\nenabled=true\n");
+        let package = crate::OpenSteamTool::new().unwrap().download_package().unwrap();
+        let manifest = manifest_for(&package.version, &package);
+        println!(
+            "{}: {:?}",
+            package.version,
+            package.files.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            package
+                .files
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("OpenSteamTool.dll"))
+        );
+        assert!(package.files.keys().all(|name| !is_config(name)));
+        validate_service_config(root).unwrap();
+        install_service(root, &package).unwrap();
+        assert_migrated_settings(root);
+        assert!(!read_installed_file_names(root).iter().any(|name| is_config(name)));
+        assert_eq!(service_status(root, &manifest).state, SteamServiceState::Current);
+
+        fs::write(&config, &unmanaged).unwrap();
+        install_service(root, &package).unwrap();
+        let expected = unmanaged.replace("enabled=true", "enabled=false");
+        assert_eq!(fs::read_to_string(&config).unwrap(), expected);
+        assert_eq!(service_status(root, &manifest).state, SteamServiceState::Current);
+        assert!(!sync_service_config(root).unwrap());
+        // A subsequent change outside Drydock must be reconciled at the next startup.
+        fs::write(&config, &unmanaged).unwrap();
+        assert!(sync_service_config(root).unwrap());
+        assert_eq!(fs::read_to_string(&config).unwrap(), expected);
+        fs::remove_file(&config).unwrap();
+        install_service(root, &package).unwrap();
+        let doc = fs::read_to_string(&config)
+            .unwrap()
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        for section in ["update", "donate", "cloud"] {
+            assert_eq!(doc[section]["enabled"].as_bool(), Some(false));
+        }
+        assert_eq!(service_status(root, &manifest).state, SteamServiceState::Current);
+    }
+
+    #[test]
+    fn failed_marker_commit_rolls_back_configuration_and_binaries_together() {
+        let steam = fake_steam_dir();
+        let root = steam.path();
+        install_service(root, &make_package("1", &[("OpenSteamTool.dll", b"MZold")])).unwrap();
+        let config = root.join(configuration::NAME);
+        let original = "[update]\nenabled=true\n# user notes\n";
+        fs::write(&config, original).unwrap();
+        fs::create_dir(root.join(MARKER_NAME).with_extension("json.new")).unwrap();
+        assert!(install_service(root, &make_package("2", &[("OpenSteamTool.dll", b"MZnew")])).is_err());
+        assert_eq!(fs::read_to_string(config).unwrap(), original);
+        assert_eq!(fs::read(root.join("OpenSteamTool.dll")).unwrap(), b"MZold");
+        assert_eq!(read_installed_version(root), "1");
+    }
+
+    #[test]
+    fn invalid_config_stops_the_update_without_changing_files_or_version() {
+        let steam = fake_steam_dir();
+        let root = steam.path();
+        install_service(root, &make_package("1", &[("OpenSteamTool.dll", b"MZold")])).unwrap();
+        let config = root.join(configuration::NAME);
+        fs::write(&config, "[broken").unwrap();
+        let package = make_package("2", &[("OpenSteamTool.dll", b"MZnew")]);
+        assert!(install_service(root, &package).is_err());
+        assert!(sync_service_config(root).is_err());
+        assert_eq!(fs::read_to_string(config).unwrap(), "[broken");
+        assert_eq!(fs::read(root.join("OpenSteamTool.dll")).unwrap(), b"MZold");
+        assert_eq!(read_installed_version(root), "1");
     }
 
     #[test]

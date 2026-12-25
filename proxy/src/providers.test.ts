@@ -17,6 +17,9 @@ import { fetchWithDeadline, readBody, releaseResponse, retryAfterSeconds, type D
 import { requireZip } from "./packageCheck.js";
 import { registerDepotRoutes, type DepotUpstreams } from "./routes/depot.js";
 import { loadConfig } from "./config.js";
+import { RyuClient } from "./ryu.js";
+import { compactEntries } from "./gamelistCache.js";
+import type { Config } from "./config.js";
 import type { RawStream } from "./depotbox.js";
 
 const log = { info() {}, warn() {}, error() {} } as unknown as FastifyBaseLogger;
@@ -253,6 +256,52 @@ test("a 429 carries the wait the provider asked for", async () => {
     );
   } finally {
     await stop(limited.server);
+  }
+});
+
+test("DepotBox deadlines honor existing overrides and the long-request dispatcher works", async () => {
+  const previous = process.env;
+  const { server, base } = await serve((_req, res) => res.end("test"));
+  try {
+    process.env = { ...previous, PROVIDER_SOURCES: "depotbox", DEPOTBOX_API_KEY: "fixture", DRYDOCK_HMAC_SECRET: "fixture" };
+    delete process.env.DEPOT_PACKAGE_TIMEOUT_MS;
+    delete process.env.DEPOTBOX_PACKAGE_TIMEOUT_MS;
+    delete process.env.DEPOTBOX_LUA_TIMEOUT_MS;
+    const defaults = loadConfig();
+    assert.equal(defaults.depotboxPackageTimeoutMs, 900_000);
+    assert.equal(defaults.depotboxLuaTimeoutMs, 300_000);
+    assert.equal(defaults.depotPackageTimeoutMs, 300_000);
+    const response = await fetchWithDeadline(base, {}, defaults.depotboxPackageTimeoutMs, TEST);
+    assert.equal(await readBody(response.text(), TEST, response), "test");
+    process.env.DEPOT_PACKAGE_TIMEOUT_MS = "42000";
+    assert.equal(loadConfig().depotboxPackageTimeoutMs, 42000);
+    process.env.DEPOTBOX_PACKAGE_TIMEOUT_MS = "84000";
+    assert.equal(loadConfig().depotboxPackageTimeoutMs, 84000);
+    assert.equal(loadConfig().depotPackageTimeoutMs, 42000);
+  } finally {
+    process.env = previous;
+    await stop(server);
+  }
+});
+
+test("Ryu types survive higher-priority listings without duplicate tags or lost filters", async () => {
+  const { server, base } = await serve((_req, res) => res.end(JSON.stringify([
+    null, { appid: "1", name: "old", type: "dLc", tags: ["tag:action"] },
+    { appid: "2", name: "demo", type: "Demo", tags: ["tag:demo"] },
+    { appid: "3", name: "hidden", type: "Tool", tags: ["nsfw:gore"] },
+    { appid: "4", name: "other", type: "untrusted" },
+  ])));
+  try {
+    const ryu = new RyuClient({ ryuBase: base, gamelistTimeoutMs: 5000 } as Config);
+    const top = { fetchGamelist: async () => JSON.stringify({ games: [{ appid: 1, name: "new" }] }) };
+    const games = await new MergedGamelistSource([{ name: "depotbox", source: top }, { name: "ryu", source: ryu }], log).fetchMerged();
+    assert.deepEqual(compactEntries(games, true), [
+      { appid: 1, name: "new", tags: ["action", "DLC"] },
+      { appid: 2, name: "demo", tags: ["demo"] },
+      { appid: 4, name: "other", tags: [] },
+    ]);
+  } finally {
+    await stop(server);
   }
 });
 

@@ -552,7 +552,10 @@ impl DrydockApp {
     /// reinstall instant and works with no network at all.
     pub(in crate::ui) fn install_steam_game(&mut self, app_id: u32) {
         let restored = match self.steam.root.clone() {
-            Some(root) => restore_payload_into_steam(&self.payload_store, &root, app_id),
+            Some(root) => {
+                let _lock = self.unlock_writes.write();
+                restore_payload_into_steam(&self.payload_store, &root, app_id)
+            }
             None => Ok((false, 0)),
         };
         // A failed restore is worth saying out loud but must not block the install: Steam can still

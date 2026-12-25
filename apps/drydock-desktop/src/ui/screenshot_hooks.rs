@@ -132,6 +132,8 @@ impl DrydockApp {
                     listed,
                     updated,
                     needs_update: false,
+                    retry_at: None,
+                    catalog_stale: false,
                 };
                 self.source_picker = Some(SourcePicker {
                     app_id: 730,
