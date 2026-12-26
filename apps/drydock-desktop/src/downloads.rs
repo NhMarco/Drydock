@@ -221,12 +221,13 @@ pub(crate) fn run_depot_job(
     // A package carries every depot the app has — the Windows, macOS and Linux builds of the same
     // game, each its full size. Only what Windows installs is downloaded (and verified): the rest
     // would take several times the disk space and make a verify report every file of it as missing.
-    let foreign = if cracked {
+    let mut foreign = if cracked {
         step("Checking which depots Windows installs…");
         drydock_core::fetch_non_windows_depots(app_id).ok()
     } else {
         None
     };
+    let mut origin = source;
     let mut data = if cracked {
         // The build the fix is made for: pinned by its Lua, the manifests from the fix folder or —
         // while the game is still on that build — today's package.
@@ -265,12 +266,35 @@ pub(crate) fn run_depot_job(
             .map(drydock_core::HubcapClient::new)
             .transpose()
             .map_err(|error| error.to_string())?;
-        drydock_core::sources::depot_data(&proxy, hubcap.as_ref(), app_id, source, cancel).map_err(
-            |error| match error {
+        if matches!(kind, DownloadKind::Download) {
+            let selected = drydock_core::sources::install_package(
+                &proxy,
+                hubcap.as_ref(),
+                app_id,
+                source,
+                drydock_core::sources::InstallTarget::Download,
+                cancel,
+            );
+            stopped()?;
+            let selected = selected?;
+            origin = selected.origin;
+            foreign = Some(selected.foreign);
+            selected.data
+        } else {
+            let (package, served) = drydock_core::sources::depot_data_with_origin(
+                &proxy,
+                hubcap.as_ref(),
+                app_id,
+                source,
+                cancel,
+            )
+            .map_err(|error| match error {
                 drydock_core::DepotDownloadError::Cancelled => STOPPED_WHILE_PREPARING.to_owned(),
                 other => other.to_string(),
-            },
-        )?
+            })?;
+            origin = served;
+            package
+        }
     };
     stopped()?;
 
@@ -342,7 +366,10 @@ pub(crate) fn run_depot_job(
             let what = if cracked {
                 format!("the cracked version of {name}")
             } else {
-                name.to_owned()
+                format!(
+                    "{name} ({})",
+                    origin.map_or("Automatic, provider unknown", drydock_core::DepotSource::label)
+                )
             };
             Ok(format!(
                 "Downloaded {what} — {} files, {}{skipped}",

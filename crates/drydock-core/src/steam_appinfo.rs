@@ -8,7 +8,8 @@
 
 use std::collections::BTreeSet;
 use std::io::Read;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use reqwest::blocking::Client;
 use reqwest::header::USER_AGENT;
@@ -18,26 +19,103 @@ use crate::version::user_agent;
 
 const MAXIMUM_APPINFO_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Fetches an app's public `app_info` document from the SteamCMD.net mirror.
+struct Entry {
+    id: u32,
+    fetched: Instant,
+    bytes: Vec<u8>,
+}
+
+// Bound memory and serialize concurrent lookups of the same app, including
+// guard, source picker and download workers. Never hold the cooldown lock over I/O.
+#[derive(Default)]
+struct AppInfoCache {
+    slots: [Mutex<Option<Entry>>; 16],
+    cooldown: Mutex<Option<Instant>>,
+}
+
+impl AppInfoCache {
+    fn fetch(&self, app_id: u32, base: &str) -> Result<serde_json::Value, SteamAppInfoError> {
+        if app_id == 0 {
+            return Err(SteamAppInfoError::InvalidAppId);
+        }
+        let mut slot = self.slots[app_id as usize % self.slots.len()]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = slot
+            .as_ref()
+            .filter(|e| e.id == app_id && e.fetched.elapsed() < Duration::from_secs(120))
+        {
+            return Ok(serde_json::from_slice(&hit.bytes)?);
+        }
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(20))
+            .build()?;
+        let mut retries = 0;
+        let response = loop {
+            let until = *self
+                .cooldown
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(wait) = until.and_then(|end| end.checked_duration_since(Instant::now())) {
+                if retries >= 2 || wait > Duration::from_secs(3) {
+                    return Err(SteamAppInfoError::RateLimited(wait.as_secs() + 1));
+                }
+                retries += 1;
+                std::thread::sleep(wait);
+                continue;
+            }
+            let response = client
+                .get(format!("{base}/{app_id}"))
+                .header(USER_AGENT, user_agent())
+                .send()?;
+            if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
+                break response.error_for_status()?;
+            }
+            let seconds = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(retry_seconds)
+                .unwrap_or(if retries >= 2 { 30 } else { 1 << retries })
+                .clamp(1, 86400);
+            let mut cooldown = self
+                .cooldown
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *cooldown = (*cooldown).max(Some(Instant::now() + Duration::from_secs(seconds)));
+        };
+        let mut bytes = Vec::new();
+        response.take(MAXIMUM_APPINFO_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAXIMUM_APPINFO_BYTES {
+            return Err(SteamAppInfoError::TooLarge);
+        }
+        let doc: serde_json::Value = serde_json::from_slice(&bytes)?;
+        if doc["data"][app_id.to_string()]["depots"]["branches"]["public"]["buildid"]
+            .as_str()
+            .is_some_and(|id| id.parse::<u64>().is_ok_and(|n| n > 0))
+        {
+            *slot = Some(Entry {
+                id: app_id,
+                fetched: Instant::now(),
+                bytes,
+            });
+        }
+        Ok(doc)
+    }
+}
+
+fn retry_seconds(value: &str) -> Option<u64> {
+    if let Ok(seconds) = value.trim().parse() {
+        return Some(seconds);
+    }
+    let deadline = jiff::Timestamp::strptime("%a, %d %b %Y %H:%M:%S GMT%z", format!("{value}+0000")).ok()?;
+    Some(u64::try_from(deadline.as_second() - jiff::Timestamp::now().as_second()).unwrap_or_default())
+}
+
 pub(crate) fn fetch_app_info(app_id: u32) -> Result<serde_json::Value, SteamAppInfoError> {
-    if app_id == 0 {
-        return Err(SteamAppInfoError::InvalidAppId);
-    }
-    let client = Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(20))
-        .build()?;
-    let response = client
-        .get(format!("https://api.steamcmd.net/v1/info/{app_id}"))
-        .header(USER_AGENT, user_agent())
-        .send()?
-        .error_for_status()?;
-    let mut bytes = Vec::new();
-    response.take(MAXIMUM_APPINFO_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAXIMUM_APPINFO_BYTES {
-        return Err(SteamAppInfoError::TooLarge);
-    }
-    Ok(serde_json::from_slice(&bytes)?)
+    static CACHE: std::sync::LazyLock<AppInfoCache> = std::sync::LazyLock::new(AppInfoCache::default);
+    CACHE.fetch(app_id, "https://api.steamcmd.net/v1/info")
 }
 
 /// The depots of `app_id` that Steam marks for another operating system.
@@ -207,6 +285,8 @@ pub fn public_build_time(json: &serde_json::Value, app_id: u32) -> Option<u64> {
 
 #[derive(Debug, Error)]
 pub enum SteamAppInfoError {
+    #[error("SteamCMD request limit reached (HTTP 429). Try again in {0} seconds.")]
+    RateLimited(u64),
     #[error("The selected app has no App ID")]
     InvalidAppId,
     #[error("The Steam app-info response exceeded the maximum allowed size")]
@@ -222,6 +302,69 @@ pub enum SteamAppInfoError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_after_date_and_seconds() {
+        assert_eq!(retry_seconds("12"), Some(12));
+        assert_eq!(retry_seconds("Sun, 06 Nov 1994 08:49:37 GMT"), Some(0));
+        assert_eq!(retry_seconds("invalid"), None);
+    }
+
+    fn server(replies: Vec<(&'static str, &'static str)>) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            for (status, body) in replies {
+                let (mut socket, _) = listener.accept().unwrap();
+                for line in std::io::BufReader::new(&socket).lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        (base, handle)
+    }
+
+    #[test]
+    fn short_429_then_one_shared_success() {
+        let (base, worker) = server(vec![
+            ("429 Limited\r\nRetry-After: 1", ""),
+            (
+                "200 OK",
+                r#"{"data":{"10":{"depots":{"branches":{"public":{"buildid":"9"}}}}}}"#,
+            ),
+        ]);
+        let cache = AppInfoCache::default();
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| assert!(cache.fetch(10, &base).is_ok()));
+            }
+        });
+        worker.join().unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(1));
+    }
+
+    #[test]
+    fn long_429_blocks_other_apps_without_repeating_request() {
+        let (base, worker) = server(vec![("429 Limited\r\nRetry-After: 60", "")]);
+        let cache = AppInfoCache::default();
+        for app in [10, 11] {
+            assert!(matches!(
+                cache.fetch(app, &base),
+                Err(SteamAppInfoError::RateLimited(1..=61))
+            ));
+        }
+        worker.join().unwrap();
+    }
 
     #[test]
     fn the_public_build_time_is_read_from_its_branch() {

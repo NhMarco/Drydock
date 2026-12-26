@@ -153,10 +153,8 @@ export function registerDepotRoutes(
         return reply.send(body);
       };
 
-      // Serve a cached package for 24h so on-demand upstream packaging runs at most once per app (and
-      // chosen source) per day. `getOrFetch` also collapses concurrent misses for the same key into a
-      // single upstream fetch — packaging a large title takes minutes, and every duplicate request
-      // used to start its own job and race to write the same cache entry.
+      // A transport-level ZIP check cannot guarantee a complete build. Retain
+      // request coalescing, but never treat an unchecked copy as fresh for a day.
       const cacheKey = chosen === undefined ? `depot:${appid}` : `depot:${appid}:${chosen}`;
       let source: DepotPackageSourceName | "cache" = "cache";
       let lastError: unknown;
@@ -195,16 +193,14 @@ export function registerDepotRoutes(
       };
 
       try {
-        const { hit, cached } = await cache.getOrFetch(cacheKey, "application/zip", openUpstream);
-        return await serveCached(hit, cached ? "cache" : source, cached ? "HIT" : "MISS");
+        const { hit, cached } = await cache.getOrFetch(cacheKey, "application/zip", openUpstream, {
+          maxAgeMs: 5 * 60_000,
+          provider: () => source,
+        });
+        const reported = sources.find((s) => s.name === hit.provider)?.name ?? chosen ?? source;
+        return await serveCached(hit, reported, cached ? "HIT" : "MISS");
       } catch (error) {
-        // Every candidate failed. An expired copy on disk is a better answer than an error, and it
-        // costs nobody anything.
-        const stale = await cache.getStale(cacheKey);
-        if (stale) {
-          req.log.info({ appid, storedAt: stale.storedAt }, "No provider served the package; serving the copy on disk.");
-          return await serveCached(stale, "cache", "HIT");
-        }
+        // A stale archive must not hide a failed refresh.
         // Deliberately *not* falling back to piping `raw.stream` here: by the time a cache write
         // fails its pipeline has already consumed part (or all) of the upstream stream, so replaying
         // it would send a silently truncated ZIP under a correct-looking Content-Length. A clean

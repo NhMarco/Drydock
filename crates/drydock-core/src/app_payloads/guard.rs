@@ -169,7 +169,34 @@ impl PublicBuild {
         Self::from_info(&doc, app_id).ok_or_else(|| "Steam returned no public Windows build".into())
     }
 
-    fn from_info(doc: &serde_json::Value, app_id: u32) -> Option<Self> {
+    /// Require each public Windows base depot, without treating optional DLC as a prerequisite.
+    pub fn validate_base(&self, files: &BTreeMap<String, Vec<u8>>) -> Result<(), String> {
+        let missing = self
+            .base
+            .iter()
+            .filter(|id| {
+                let name = &self.files[*id];
+                files.get(name).is_none_or(Vec::is_empty)
+            })
+            .count();
+        if missing > 0 {
+            return Err(format!(
+                "Incomplete package for Windows build {}. {missing} of {} base game manifests missing or out of date.",
+                self.id,
+                self.base.len()
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn missing_count(&self, files: &BTreeMap<String, Vec<u8>>) -> usize {
+        self.files
+            .values()
+            .filter(|name| files.get(*name).is_none_or(Vec::is_empty))
+            .count()
+    }
+
+    pub(crate) fn from_info(doc: &serde_json::Value, app_id: u32) -> Option<Self> {
         let depots = &doc["data"][app_id.to_string()]["depots"];
         let id = number(&depots["branches"]["public"]["buildid"])?;
         let mut files = BTreeMap::new();
@@ -388,6 +415,28 @@ mod tests {
             APP,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn package_validation_requires_current_base_but_not_optional_content() {
+        let mut build = public();
+        let mut files = BTreeMap::from([
+            ("228989_1.manifest".to_owned(), vec![1]),
+            (DLC.to_owned(), vec![2]),
+        ]);
+        assert!(build.validate_base(&files).is_err());
+        files.insert("3357651_11.manifest".into(), vec![3]);
+        assert!(build.validate_base(&files).is_err());
+        files.clear();
+        files.insert(BASE.into(), vec![4]);
+        build.validate_base(&files).unwrap();
+        build.base.insert("99".into());
+        build.files.insert("99".into(), "99_10.manifest".into());
+        assert!(build.validate_base(&files).is_err());
+        files.insert("99_10.manifest".into(), vec![]);
+        assert!(build.validate_base(&files).is_err());
+        files.insert("99_10.manifest".into(), vec![5]);
+        build.validate_base(&files).unwrap();
     }
 
     #[test]

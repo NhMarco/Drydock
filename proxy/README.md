@@ -106,7 +106,7 @@ All responses are JSON unless noted. Protected endpoints require the HMAC header
 | GET    | `/v1/lua/:appid`        | yes  | The app's unlock Lua from the first provider that has one. 30 requests/min per client (`LUA_RATE_MAX`). |
 | GET    | `/v1/service/manifest`, `/v1/service/file/:name` | yes | Steam Service (OST) payload from GitHub. |
 | GET    | `/v1/repacks`           | yes  | `{ "repacks": [{ "appid", "sources": [{ "repacker", "link" }] }] }`. External http(s) download links; no file bytes. |
-| GET    | `/v1/depot/package/:appid` | yes | `application/zip` of the app's depot `.manifest` files plus the depot keys (an `<appid>.lua` with keyed `addappid` lines, from every provider). Streamed. `X-Depot-Source` names the upstream that served it, `X-Cache` is `MISS`/`HIT`. `?source=<name>` asks only that provider. |
+| GET    | `/v1/depot/package/:appid` | yes | `application/zip` of the app's depot `.manifest` files plus the depot keys (an `<appid>.lua` with keyed `addappid` lines, from every provider). Streamed. Depot responses expire after at most five minutes and are never served stale. `X-Depot-Source` names the upstream that served it, `X-Cache` is `MISS`/`HIT`. `?source=<name>` asks only that provider. |
 | GET    | `/v1/sources/:appid`    | yes  | `{ "sources": [{ "name", "listed", "updated" }] }` in `PROVIDER_SOURCES` order: whether each provider lists the app (`null` when it cannot say) and, where it dates its unlocks, when it last updated this one (Unix seconds). |
 
 `/v1/depot/package/:appid` relays the per-app depot package Drydock uses to download real game files

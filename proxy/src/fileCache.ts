@@ -14,12 +14,14 @@ import { Readable } from "node:stream";
 import type { FastifyBaseLogger } from "fastify";
 
 interface Meta {
+  provider?: string;
   contentType: string;
   storedAt: number;
   size: number;
 }
 
 export interface CacheHit {
+  provider?: string;
   stream: () => Readable;
   contentType: string;
   contentLength: number;
@@ -201,11 +203,11 @@ export class FileCache {
   }
 
   /** A fresh cached entry for `key`, or `null` when absent or older than the TTL. */
-  async get(key: string): Promise<CacheHit | null> {
+  async get(key: string, maxAgeMs = this.ttlMs): Promise<CacheHit | null> {
     if (this.ttlMs <= 0) return null;
     const entry = await this.read(key);
     if (!entry) return null;
-    return Date.now() - entry.storedAt > this.ttlMs ? null : entry;
+    return Date.now() - entry.storedAt > Math.min(this.ttlMs, maxAgeMs) ? null : entry;
   }
 
   /**
@@ -226,6 +228,7 @@ export class FileCache {
       if (info.size !== parsed.size) return null;
       return {
         stream: () => createReadStream(data),
+        ...(typeof parsed.provider === "string" ? { provider: parsed.provider } : {}),
         contentType: parsed.contentType,
         contentLength: parsed.size,
         storedAt: parsed.storedAt,
@@ -236,7 +239,7 @@ export class FileCache {
   }
 
   /** Stores `source` under `key`, returning the resulting cache hit so the caller can serve it. */
-  async put(key: string, source: Readable, contentType: string): Promise<CacheHit> {
+  async put(key: string, source: Readable, contentType: string, provider?: string): Promise<CacheHit> {
     const { data, meta } = this.paths(key);
     await mkdir(this.dir, { recursive: true });
     const temporary = `${data}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
@@ -269,7 +272,7 @@ export class FileCache {
       // Write the sidecar *before* publishing the data file, so a reader can never see a fresh data
       // file described by the previous entry's metadata (which `get` would then reject on the size
       // check, making the key permanently un-cacheable).
-      const record: Meta = { contentType, storedAt, size: info.size };
+      const record: Meta = { contentType, storedAt, size: info.size, ...(provider ? { provider } : {}) };
       await this.exclusive(async () => {
         await writeFile(temporaryMeta, JSON.stringify(record));
         await rename(temporary, data);
@@ -280,6 +283,7 @@ export class FileCache {
         contentType,
         contentLength: info.size,
         storedAt: record.storedAt,
+        ...(provider ? { provider } : {}),
       };
     } catch (error) {
       await rm(temporary, { force: true }).catch(() => {});
@@ -304,17 +308,22 @@ export class FileCache {
     key: string,
     contentType: string,
     open: () => Promise<Readable>,
+    options: { maxAgeMs?: number; provider?: () => string } = {},
   ): Promise<{ hit: CacheHit; cached: boolean }> {
+    const fetch = async () => {
+      const stream = await open();
+      return this.put(key, stream, contentType, options.provider?.());
+    };
     if (this.ttlMs <= 0) {
-      return { hit: await this.put(key, await open(), contentType), cached: false };
+      return { hit: await fetch(), cached: false };
     }
-    const existing = await this.get(key);
+    const existing = await this.get(key, options.maxAgeMs);
     if (existing) return { hit: existing, cached: true };
 
     const pending = this.inFlight.get(key);
     if (pending) return { hit: await pending, cached: true };
 
-    const work = (async () => this.put(key, await open(), contentType))();
+    const work = fetch();
     this.inFlight.set(key, work);
     try {
       return { hit: await work, cached: false };

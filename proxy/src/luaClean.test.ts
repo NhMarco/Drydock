@@ -254,7 +254,7 @@ test("the depot route serves the cleaned package, also from a copy cached before
     const hash = createHash("sha1").update("depot:71").digest("hex");
     const metaPath = join(dir, "filecache", `${hash}.json`);
     const meta = JSON.parse(await readFile(metaPath, "utf8")) as { storedAt: number };
-    await writeFile(metaPath, JSON.stringify({ ...meta, storedAt: Date.now() - 60 * 60 * 1000 }));
+    await writeFile(metaPath, JSON.stringify({ ...meta, storedAt: Date.now() - 60_000 }));
     const cache2 = new FileCache(dir, 24 * 60 * 60 * 1000, log);
     const app2 = Fastify();
     registerDepotRoutes(app2, upstreams, ["depotbox"], cache2, async () => {}, new ProviderCooldown());

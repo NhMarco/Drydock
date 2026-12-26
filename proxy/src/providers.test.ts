@@ -540,3 +540,39 @@ test("requireZip assembles multi-chunk headers cleanly before inspecting entries
   );
   assert.deepEqual(Buffer.concat(collected), archive);
 });
+
+test("package cache preserves origin and never replays an expired response after a failed refresh", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "drydock-age-"));
+  const app = Fastify();
+  try {
+    let calls = 0;
+    const upstreams = {
+      depotbox: { downloadDepotPackage: async () => {
+        if (++calls > 1) throw new UpstreamError(502, "unavailable");
+        return raw(PACKAGE, "application/zip");
+      } },
+    } as unknown as DepotUpstreams;
+    const cache = new FileCache(dir, 86_400_000, log);
+    registerDepotRoutes(app, upstreams, ["depotbox"], cache, async () => {}, new ProviderCooldown());
+    const get = () => app.inject({ url: "/v1/depot/package/70" });
+    const first = await Promise.all([get(), get()]);
+    for (const response of first) {
+      assert.equal(response.statusCode, 200);
+      assert.equal(response.headers["x-depot-source"], "depotbox");
+    }
+    const cached = await get();
+    assert.equal(cached.headers["x-cache"], "HIT");
+    assert.equal(cached.headers["x-depot-source"], "depotbox");
+    assert.equal(calls, 1);
+    const { createHash } = await import("node:crypto");
+    const { readFile } = await import("node:fs/promises");
+    const meta = join(dir, "filecache", createHash("sha1").update("depot:70").digest("hex") + ".json");
+    await writeFile(meta, JSON.stringify({ ...JSON.parse(await readFile(meta, "utf8")), storedAt: Date.now() - 360_000 }));
+    assert.ok(await cache.get("depot:70"));
+    assert.equal((await get()).statusCode, 502);
+    assert.equal(calls, 2);
+  } finally {
+    await app.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

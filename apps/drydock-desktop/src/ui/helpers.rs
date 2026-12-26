@@ -1128,17 +1128,3 @@ pub(in crate::ui) fn restore_payload_into_steam(
     let manifests = report.restored;
     Ok((lua_restored, manifests))
 }
-
-/// Renders the note shown after an add/update, folding in how the depot-manifest copy went.
-pub(in crate::ui) fn added_note(name: &str, manifests: &Result<usize, String>) -> String {
-    match manifests {
-        Ok(0) => format!("\"{name}\" added to Steam. No depot manifests were packaged for it."),
-        Ok(count) => format!("\"{name}\" added to Steam, with {count} depot manifest(s) cached."),
-        // Worth spelling out: without the package the unlock came from the Lua API, whose
-        // `setManifestid` lines are commented out — Steam is then free to install any build.
-        Err(reason) => format!(
-            "\"{name}\" added to Steam, but its depot package was unavailable ({reason}), so no \
-             manifests were cached and the unlock is not pinned to a build. Press Update later."
-        ),
-    }
-}

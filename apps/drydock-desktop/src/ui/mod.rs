@@ -1985,79 +1985,39 @@ impl DrydockApp {
                 if service_status(&root, &manifest).state != SteamServiceState::Current {
                     return Err("Install or update the Steam Service before adding an app.".to_owned());
                 }
-                // One fetch for both halves. The package's own Lua is the one to install: it is cut
-                // from the same build as the manifests beside it, so its `setManifestid` lines are
-                // active and pin exactly those GIDs. The Lua API answers for the *current* build
-                // instead, with the pins commented out — Steam then resolves a build of its own
-                // choosing and the manifests cached here are never the ones it asks for.
-                let depot = drydock_core::sources::depot_data_with_origin(
-                    &client,
-                    hubcap.as_ref(),
-                    app_id,
-                    source,
-                    &AtomicBool::new(false),
-                );
-                let origin = depot.as_ref().ok().and_then(|(_, origin)| *origin).or(source);
-                let depot = depot.map(|(data, _)| data);
-                let (file_name, bytes, manifests) = match &depot {
-                    Ok(data) if data.lua.is_some() => {
-                        let (name, bytes) = data.lua.clone().expect("checked above");
-                        (name, bytes, Ok(&data.raw_manifests))
-                    }
-                    // No package, or one without a Lua: fall back to the Lua API so the app can
-                    // still be unlocked, and say so — that unlock is not pinned to a build. Hubcap has
-                    // no Lua of its own outside its package.
-                    other => {
-                        if source == Some(DepotSource::Hubcap) {
-                            return Err(match other {
-                                Err(error) => error.to_string(),
-                                Ok(_) => "Hubcap Manifest's package carried no unlock Lua".to_owned(),
-                            });
-                        }
-                        let bytes = client
-                            .download_lua_from(app_id, source.map(DepotSource::key))
-                            .map_err(|error| error.to_string())?;
-                        let error = match other {
-                            Err(error) => error.to_string(),
-                            Ok(_) => "the depot package carried no unlock Lua".to_owned(),
-                        };
-                        (format!("{app_id}.lua"), bytes, Err(error))
-                    }
-                };
-                let installed_names = vec![file_name.clone()];
-                let mut payload = std::collections::BTreeMap::new();
-                payload.insert(file_name.clone(), bytes.clone());
+                let drydock_core::sources::InstallPackage { data, origin, .. } =
+                    drydock_core::sources::install_package(
+                        &client,
+                        hubcap.as_ref(),
+                        app_id,
+                        source,
+                        drydock_core::sources::InstallTarget::Steam,
+                        &AtomicBool::new(false),
+                    )
+                    .map_err(|why| format!("{why} Nothing added."))?;
+                let provider = origin.map_or("Automatic (provider unknown)", DepotSource::label);
+                let (file_name, bytes) = data
+                    .lua
+                    .as_ref()
+                    .filter(|(_, bytes)| !bytes.is_empty())
+                    .ok_or_else(|| format!("{provider} — incomplete package. Nothing added."))?;
                 let _write = writes.write();
+                let count = install_depot_manifests(&root, &data.raw_manifests).map_err(|e| e.to_string())?;
+                let payload = std::collections::BTreeMap::from([(file_name.clone(), bytes.clone())]);
                 add_app_files(&root, &payload).map_err(|error| error.to_string())?;
-
-                let mut backup_note = String::new();
-                let installed = match manifests {
-                    Ok(raw) => {
-                        let count = install_depot_manifests(&root, raw).map_err(|e| e.to_string());
-                        // Our own copy of both, so a later reinstall needs no network. Failing to
-                        // keep it does not undo an otherwise successful add, so it is reported beside
-                        // the result rather than as it.
-                        backup_note =
-                            payload_backup_note(&store, app_id, Some((&file_name, &bytes)), raw, origin);
-                        count
-                    }
-                    Err(error) => {
-                        if !store.has(app_id) {
-                            backup_note = payload_backup_note(
-                                &store,
-                                app_id,
-                                Some((&file_name, &bytes)),
-                                &Default::default(),
-                                origin,
-                            );
-                        }
-                        Err(error)
-                    }
-                };
+                let backup_note = payload_backup_note(
+                    &store,
+                    app_id,
+                    Some((file_name, bytes)),
+                    &data.raw_manifests,
+                    origin,
+                );
                 Ok(ServiceOutcome::Added {
                     app_id,
-                    files: installed_names,
-                    note: added_note(&name, &installed) + &backup_note,
+                    files: vec![file_name.clone()],
+                    note: format!(
+                        "{name} added to the Steam library. Source: {provider}. {count} manifests saved. Installation is separate.{backup_note}"
+                    ),
                     source: UnlockSource::Latest,
                 })
             })();
