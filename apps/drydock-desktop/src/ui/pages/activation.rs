@@ -272,14 +272,16 @@ impl DrydockApp {
         let installed = self.settings.installed_games.get(&app_id);
         let cracked = installed.is_some_and(|game| game.cracked);
         let source = installed.and_then(|game| DepotSource::from_key(&game.source));
-        self.spawn_job(
+        if !self.spawn_job(
             app_id,
             name,
             DownloadKind::Verify,
             cracked,
             source,
             Some(root.clone()),
-        );
+        ) {
+            return;
+        }
         self.activation_verify = Some((app_id, root));
         self.status = "Verifying the game files before activation…".into();
         self.status_error = false;

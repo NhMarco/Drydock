@@ -622,7 +622,8 @@ pub struct DrydockApp {
     pub(in crate::ui) dynamic_refresh_receiver: Option<Receiver<DynamicStateSnapshot>>,
     /// Something the running scan reads has changed since it started, so its result is outdated.
     pub(in crate::ui) dynamic_refresh_stale: bool,
-    pub(in crate::ui) uninstall_receiver: Option<Receiver<UninstallResult>>,
+    install_folders: crate::downloads::InstallFolders,
+    uninstall: Option<UninstallJob>,
     // Completion wakes the UI. A running game must not keep the app repainting.
     launch_results: Vec<Receiver<Option<String>>>,
     pub(in crate::ui) cache_clear_receiver: Option<Receiver<Result<u64, String>>>,
@@ -650,7 +651,12 @@ pub(in crate::ui) enum ConfirmAction {
     RestartSteam,
 }
 
-pub(in crate::ui) type UninstallResult = (u32, String, Result<(), String>);
+struct UninstallJob {
+    app_id: u32,
+    name: String,
+    folder: crate::downloads::FolderUse,
+    receiver: Receiver<Result<(), String>>,
+}
 
 pub(in crate::ui) struct DynamicStateSnapshot {
     pub(in crate::ui) cloud_dll_status: Option<drydock_core::DllStatus>,
@@ -1084,7 +1090,8 @@ impl DrydockApp {
             download_switch_pending: false,
             dynamic_refresh_receiver: None,
             dynamic_refresh_stale: false,
-            uninstall_receiver: None,
+            install_folders: Default::default(),
+            uninstall: None,
             launch_results: Vec::new(),
             cache_clear_receiver: None,
             offline_mode: false,
@@ -1784,7 +1791,7 @@ impl DrydockApp {
         if self.offline_mode {
             return;
         }
-        if self.background_action.is_some() || self.uninstall_receiver.is_some() || !self.fixes_loaded {
+        if self.background_action.is_some() || self.uninstall.is_some() || !self.fixes_loaded {
             return;
         }
         let Some((app_id, root)) = self.pending_fixes.pop_front() else {
@@ -2827,7 +2834,7 @@ impl DrydockApp {
             || self.cloud_download_receiver.is_some()
             || self.cloud_oauth_receiver.is_some()
             || self.dynamic_refresh_receiver.is_some()
-            || self.uninstall_receiver.is_some()
+            || self.uninstall.is_some()
             || self.cache_clear_receiver.is_some()
             || self.crack_plan_receiver.is_some()
             || self.hubcap_catalog_receiver.is_some()

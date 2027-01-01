@@ -29,13 +29,24 @@ impl DrydockApp {
         cracked: bool,
         source: Option<DepotSource>,
         root: Option<PathBuf>,
-    ) {
+    ) -> bool {
         if !self.require_online() {
-            return;
+            return false;
         }
         let steam_root = self.steam.root.clone();
         let installed_dir =
             root.or_else(|| crate::downloads::installed_directory(&self.settings, &self.manifests, app_id));
+        if self.uninstall.as_ref().is_some_and(|job| {
+            job.app_id == app_id
+                || installed_dir
+                    .as_deref()
+                    .is_some_and(|path| job.folder.overlaps(path))
+        }) {
+            self.status = "Wait for the uninstall to finish before using this folder.".into();
+            self.status_error = true;
+            return false;
+        }
+        let folders = self.install_folders.clone();
         let games_directory = self.games_directory();
         // Parallel connections (0 = fall back to the default), an optional MB/s cap and the verify
         // threads, from Settings.
@@ -73,6 +84,7 @@ impl DrydockApp {
                 installed_dir,
                 games_directory,
                 limits,
+                &folders,
                 &thread_cancel,
                 &thread_state,
                 &sender,
@@ -102,6 +114,7 @@ impl DrydockApp {
             completion_rate: Default::default(),
             finished: None,
         });
+        true
     }
 
     /// Applies a [`QueueEffect`] from [`drydock_core::download_queue`]: persist the reordered queue and
@@ -149,7 +162,7 @@ impl DrydockApp {
         if !self.require_online() {
             return;
         }
-        if self.uninstall_receiver.is_some() {
+        if self.uninstall.is_some() {
             self.status = "Wait for the uninstall to finish before starting a download.".into();
             self.status_error = true;
             return;
@@ -240,16 +253,19 @@ impl DrydockApp {
                 return;
             }
         }
-        self.download_paused = false;
-        self.download_error = None;
-        self.spawn_job(
+        if !self.spawn_job(
             front.app_id,
             front.name.clone(),
             DownloadKind::Download,
             front.cracked,
             DepotSource::from_key(&front.source),
             current,
-        );
+        ) {
+            self.pause_for_folder(self.status.clone());
+            return;
+        }
+        self.download_paused = false;
+        self.download_error = None;
         self.status = if front.cracked {
             format!("Downloading the cracked version of {}…", front.name)
         } else {
@@ -280,9 +296,10 @@ impl DrydockApp {
         let installed = self.settings.installed_games.get(&app_id);
         let cracked = installed.is_some_and(|game| game.cracked);
         let source = installed.and_then(|game| DepotSource::from_key(&game.source));
-        self.spawn_job(app_id, name, DownloadKind::Verify, cracked, source, None);
-        self.status = "Verifying files…".into();
-        self.status_error = false;
+        if self.spawn_job(app_id, name, DownloadKind::Verify, cracked, source, None) {
+            self.status = "Verifying files…".into();
+            self.status_error = false;
+        }
     }
 
     /// Cancels the currently running download and removes it from the queue once it stops.
@@ -385,23 +402,38 @@ impl DrydockApp {
         self.apply_queue_effect(effect, "Switching download…", previous)
     }
 
-    /// Removes a download listed under UP NEXT by App ID. While a verify is shown that includes the
-    /// front entry, which goes without starting the next one.
-    pub(in crate::ui) fn remove_queued_download(&mut self, app_id: u32) {
+    /// Removes a waiting download by App ID without starting the next one. The front can still be
+    /// waiting while a verify is shown or START NOW is stopping the previous download.
+    pub(in crate::ui) fn remove_queued_download(&mut self, app_id: u32) -> bool {
         let previous = self.settings.download_queue.clone();
-        let waiting_front =
-            !self.download_job_is_download() && previous.first().is_some_and(|front| front.app_id == app_id);
+        let waiting_front = previous.first().is_some_and(|front| front.app_id == app_id)
+            && !self.download_job.as_ref().is_some_and(|job| {
+                job.app_id == app_id && job.kind == DownloadKind::Download && job.finished.is_none()
+            });
         let effect = if waiting_front {
             self.settings.download_queue.remove(0);
             QueueEffect::PersistOnly
         } else {
             download_queue::remove_queued(&mut self.settings.download_queue, app_id)
         };
-        if self.apply_queue_effect(effect, "Switching download…", previous) && waiting_front {
+        if effect == QueueEffect::Unchanged
+            || !self.apply_queue_effect(effect, "Switching download…", previous)
+        {
+            return false;
+        }
+        if waiting_front {
             // Both belonged to the entry just removed; the pause stays for the ones behind it.
             self.download_error = None;
             self.download_paused &= !self.settings.download_queue.is_empty();
         }
+        if self
+            .download_last
+            .as_ref()
+            .is_some_and(|tick| tick.app_id == app_id)
+        {
+            self.download_last = None;
+        }
+        true
     }
 
     /// Makes a queued download the current one: moves it to the front and starts it. Whatever was
