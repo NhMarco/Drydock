@@ -29,13 +29,24 @@ impl DrydockApp {
         cracked: bool,
         source: Option<DepotSource>,
         root: Option<PathBuf>,
-    ) {
+    ) -> bool {
         if !self.require_online() {
-            return;
+            return false;
         }
         let steam_root = self.steam.root.clone();
         let installed_dir =
             root.or_else(|| crate::downloads::installed_directory(&self.settings, &self.manifests, app_id));
+        if self.uninstall.as_ref().is_some_and(|job| {
+            job.app_id == app_id
+                || installed_dir
+                    .as_deref()
+                    .is_some_and(|path| job.folder.overlaps(path))
+        }) {
+            self.status = "Wait for the uninstall to finish before using this folder.".into();
+            self.status_error = true;
+            return false;
+        }
+        let folders = self.install_folders.clone();
         let games_directory = self.games_directory();
         // Parallel connections (0 = fall back to the default), an optional MB/s cap and the verify
         // threads, from Settings.
@@ -73,6 +84,7 @@ impl DrydockApp {
                 installed_dir,
                 games_directory,
                 limits,
+                &folders,
                 &thread_cancel,
                 &thread_state,
                 &sender,
@@ -102,6 +114,7 @@ impl DrydockApp {
             completion_rate: Default::default(),
             finished: None,
         });
+        true
     }
 
     /// Applies a [`QueueEffect`] from [`drydock_core::download_queue`]: persist the reordered queue and
@@ -149,7 +162,7 @@ impl DrydockApp {
         if !self.require_online() {
             return;
         }
-        if self.uninstall_receiver.is_some() {
+        if self.uninstall.is_some() {
             self.status = "Wait for the uninstall to finish before starting a download.".into();
             self.status_error = true;
             return;
@@ -240,16 +253,19 @@ impl DrydockApp {
                 return;
             }
         }
-        self.download_paused = false;
-        self.download_error = None;
-        self.spawn_job(
+        if !self.spawn_job(
             front.app_id,
             front.name.clone(),
             DownloadKind::Download,
             front.cracked,
             DepotSource::from_key(&front.source),
             current,
-        );
+        ) {
+            self.pause_for_folder(self.status.clone());
+            return;
+        }
+        self.download_paused = false;
+        self.download_error = None;
         self.status = if front.cracked {
             format!("Downloading the cracked version of {}…", front.name)
         } else {
@@ -280,9 +296,10 @@ impl DrydockApp {
         let installed = self.settings.installed_games.get(&app_id);
         let cracked = installed.is_some_and(|game| game.cracked);
         let source = installed.and_then(|game| DepotSource::from_key(&game.source));
-        self.spawn_job(app_id, name, DownloadKind::Verify, cracked, source, None);
-        self.status = "Verifying files…".into();
-        self.status_error = false;
+        if self.spawn_job(app_id, name, DownloadKind::Verify, cracked, source, None) {
+            self.status = "Verifying files…".into();
+            self.status_error = false;
+        }
     }
 
     /// Cancels the currently running download and removes it from the queue once it stops.
@@ -385,6 +402,34 @@ impl DrydockApp {
         self.apply_queue_effect(effect, "Switching download…", previous)
     }
 
+    /// Uninstall must never start the next worker or proceed with an unsaved queue change.
+    pub(in crate::ui) fn dequeue_for_uninstall(&mut self, app_id: u32) -> bool {
+        let previous = self.settings.download_queue.clone();
+        self.settings
+            .download_queue
+            .retain(|entry| entry.app_id != app_id);
+        if self.persist_settings().is_err() {
+            self.settings.download_queue = previous;
+            return false;
+        }
+        if previous.first().is_some_and(|front| front.app_id == app_id) {
+            self.clear_removed_front();
+        }
+        if self
+            .download_last
+            .as_ref()
+            .is_some_and(|tick| tick.app_id == app_id)
+        {
+            self.download_last = None;
+        }
+        true
+    }
+
+    fn clear_removed_front(&mut self) {
+        self.download_error = None;
+        self.download_paused &= !self.settings.download_queue.is_empty();
+    }
+
     /// Removes a download listed under UP NEXT by App ID. While a verify is shown that includes the
     /// front entry, which goes without starting the next one.
     pub(in crate::ui) fn remove_queued_download(&mut self, app_id: u32) {
@@ -399,8 +444,7 @@ impl DrydockApp {
         };
         if self.apply_queue_effect(effect, "Switching download…", previous) && waiting_front {
             // Both belonged to the entry just removed; the pause stays for the ones behind it.
-            self.download_error = None;
-            self.download_paused &= !self.settings.download_queue.is_empty();
+            self.clear_removed_front();
         }
     }
 
@@ -637,6 +681,17 @@ impl DrydockApp {
                     self.start_front_download();
                 }
             }
+        }
+    }
+
+    /// Keep a verify result visible until acknowledged, then release the queue it was holding up.
+    pub(in crate::ui) fn dismiss_verify(&mut self) {
+        if self.download_running() {
+            return;
+        }
+        self.download_job = None;
+        if !self.download_paused {
+            self.start_front_download();
         }
     }
 
@@ -912,17 +967,18 @@ impl DrydockApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if is_verify {
                     match &verify_finished {
-                        Some(Ok(message)) => {
-                            if ui.add(primary_button("DISMISS")).clicked() {
-                                dismiss = true;
-                            }
-                            ui.label(RichText::new(message).size(10.5).color(VERDIGRIS));
-                        }
-                        Some(Err(message)) => {
-                            if ui.add(primary_button("DISMISS")).clicked() {
-                                dismiss = true;
-                            }
-                            ui.label(RichText::new(message).size(10.5).color(DANGER));
+                        Some(result) => {
+                            let label = if queue_len > 0 && !self.download_paused && !self.offline_mode {
+                                "CONTINUE QUEUE"
+                            } else {
+                                "DISMISS"
+                            };
+                            dismiss = ui.add(primary_button(label)).clicked();
+                            let (message, color) = match result {
+                                Ok(message) => (message, VERDIGRIS),
+                                Err(message) => (message, DANGER),
+                            };
+                            ui.label(RichText::new(message).size(10.5).color(color));
                         }
                         None => {
                             if ui.add(ghost_button("CANCEL")).clicked() {
@@ -1068,6 +1124,7 @@ impl DrydockApp {
                 .as_ref()
                 .is_some_and(|(pending, _)| *pending == app_id);
             self.status = if self.abandon_preparing_job() {
+                dismiss = true;
                 if for_activation {
                     "Verify cancelled — the activation was not started.".into()
                 } else {
@@ -1079,7 +1136,7 @@ impl DrydockApp {
             self.status_error = false;
         }
         if dismiss {
-            self.download_job = None;
+            self.dismiss_verify();
         }
         if let Some(app_id) = remove_queued {
             self.remove_queued_download(app_id);

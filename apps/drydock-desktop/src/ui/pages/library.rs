@@ -626,7 +626,7 @@ impl DrydockApp {
                 .as_ref()
                 .is_some_and(|job| job.app_id == app_id && job.finished.is_none())
             || self.background_action.is_some()
-            || self.uninstall_receiver.is_some()
+            || self.uninstall.is_some()
         {
             self.status = "Finish the current operation and remove this game from the download queue before removing its library entry.".into();
             self.status_error = true;
@@ -651,7 +651,19 @@ impl DrydockApp {
 
     /// Deletes a Drydock-downloaded game's install folder asynchronously (after confirmation) and forgets it.
     pub(in crate::ui) fn uninstall_drydock_game(&mut self, app_id: u32) {
-        if self.uninstall_receiver.is_some() {
+        self.confirm_uninstall(app_id, |description| {
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title("Uninstall game")
+                .set_description(description)
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show()
+                == rfd::MessageDialogResult::Yes
+        });
+    }
+
+    pub(in crate::ui) fn confirm_uninstall(&mut self, app_id: u32, confirm: impl FnOnce(String) -> bool) {
+        if self.uninstall.is_some() {
             return;
         }
         let Some(game) = self.settings.installed_games.get(&app_id).cloned() else {
@@ -672,50 +684,62 @@ impl DrydockApp {
             self.status_error = true;
             return;
         }
-        let confirmed = rfd::MessageDialog::new()
-            .set_level(rfd::MessageLevel::Warning)
-            .set_title("Uninstall game")
-            .set_description(format!(
-                "Delete \"{name}\" and all of its downloaded files from:\n{}\n\nThis cannot be undone.",
-                game.install_dir
-            ))
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show();
-        if confirmed != rfd::MessageDialogResult::Yes {
+        let queued = self
+            .settings
+            .download_queue
+            .iter()
+            .any(|entry| entry.app_id == app_id);
+        let notice = if queued {
+            "This will also remove the game from the download queue.\n\n"
+        } else {
+            ""
+        };
+        if !confirm(format!(
+            "Delete \"{name}\" and all of its downloaded files from:\n{}\n\n{notice}This cannot be undone.",
+            game.install_dir
+        )) {
             return;
         }
         let dir = PathBuf::from(&game.install_dir);
-        if !dir.is_dir() {
-            self.finish_uninstall(app_id, &name, Ok(()));
+        let Some(folder) = self.install_folders.reserve(&dir) else {
+            self.status = "Stop the download or verification using this folder before uninstalling.".into();
+            self.status_error = true;
+            return;
+        };
+        // A different download can finish while the folder is being deleted. Remove this
+        // entry durably before that worker can advance the queue, even across a restart.
+        if queued && !self.dequeue_for_uninstall(app_id) {
             return;
         }
         self.busy_label = Some(format!("Uninstalling \"{name}\"…"));
         self.status = format!("Removing \"{name}\" files…");
         self.status_error = false;
-        self.uninstall_receiver = Some(self.spawn_with_repaint(move || {
-            let res = std::fs::remove_dir_all(&dir).map_err(|error| error.to_string());
-            (app_id, name, res)
-        }));
+        let receiver = self.spawn_with_repaint(move || {
+            if matches!(dir.try_exists(), Ok(false)) {
+                return Ok(());
+            }
+            fs::remove_dir_all(&dir).map_err(|error| error.to_string())
+        });
+        self.uninstall = Some(UninstallJob {
+            app_id,
+            name,
+            folder,
+            receiver,
+        });
     }
 
     pub(in crate::ui) fn poll_uninstall(&mut self) {
-        let Some(receiver) = self.uninstall_receiver.as_ref() else {
+        let Some(job) = &self.uninstall else {
             return;
         };
-        match receiver.try_recv() {
-            Ok((app_id, name, result)) => {
-                self.uninstall_receiver = None;
-                self.busy_label = None;
-                self.finish_uninstall(app_id, &name, result);
-            }
-            Err(TryRecvError::Disconnected) => {
-                self.uninstall_receiver = None;
-                self.busy_label = None;
-                self.status = "Uninstalling the game ended unexpectedly".into();
-                self.status_error = true;
-            }
-            Err(TryRecvError::Empty) => {}
-        }
+        let result = match job.receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => Err("The uninstall worker stopped unexpectedly.".into()),
+            Err(TryRecvError::Empty) => return,
+        };
+        let job = self.uninstall.take().unwrap();
+        self.busy_label = None;
+        self.finish_uninstall(job.app_id, &job.name, result);
     }
 
     pub(in crate::ui) fn finish_uninstall(&mut self, app_id: u32, name: &str, result: Result<(), String>) {
@@ -726,9 +750,6 @@ impl DrydockApp {
         }
         self.settings.installed_games.remove(&app_id);
         self.pending_fixes.retain(|(id, _)| *id != app_id);
-        self.settings
-            .download_queue
-            .retain(|queued| queued.app_id != app_id);
         self.fix_status_cache.clear();
         self.status_error = self.persist_settings().is_err();
         self.status = if self.status_error {

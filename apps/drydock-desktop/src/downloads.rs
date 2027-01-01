@@ -12,14 +12,70 @@ pub(crate) struct JobLimits {
     pub(crate) verify_threads: u32,
 }
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, Receiver},
     },
     time::Instant,
 };
+
+/// A download/verify and an uninstall may run together, but never in overlapping folders.
+/// A new download only learns its final folder on the worker thread.
+#[derive(Clone, Default)]
+pub(crate) struct InstallFolders(Arc<Mutex<Vec<PathBuf>>>);
+
+pub(crate) struct FolderUse {
+    folders: InstallFolders,
+    root: PathBuf,
+}
+
+// A new install may not exist yet. Resolve its nearest existing parent so it compares
+// consistently with existing folders (including Windows verbatim paths and junctions).
+fn resolved_root(path: &Path) -> PathBuf {
+    for parent in path.ancestors() {
+        if let Ok(root) = std::fs::canonicalize(parent) {
+            return root.join(path.strip_prefix(parent).unwrap());
+        }
+    }
+    path.to_owned()
+}
+
+fn overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+impl FolderUse {
+    pub(crate) fn overlaps(&self, path: &Path) -> bool {
+        overlap(&self.root, &resolved_root(path))
+    }
+}
+
+impl InstallFolders {
+    pub(crate) fn reserve(&self, path: &Path) -> Option<FolderUse> {
+        let root = resolved_root(path);
+        let mut active = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if active.iter().any(|p| overlap(p, &root)) {
+            return None;
+        }
+        active.push(root.clone());
+        Some(FolderUse {
+            folders: self.clone(),
+            root,
+        })
+    }
+}
+
+impl Drop for FolderUse {
+    fn drop(&mut self) {
+        self.folders
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|path| path != &self.root);
+    }
+}
 
 /// Where a game is installed: the folder registered in the app, unless that folder is gone while
 /// Steam has the game somewhere else.
@@ -198,6 +254,7 @@ pub(crate) fn run_depot_job(
     installed_dir: Option<PathBuf>,
     games_directory: Option<PathBuf>,
     limits: JobLimits,
+    folders: &InstallFolders,
     cancel: &AtomicBool,
     state: &AtomicU8,
     sender: &mpsc::Sender<DownloadUpdate>,
@@ -345,6 +402,9 @@ pub(crate) fn run_depot_job(
     if !claim_running(state) {
         return Err(STOPPED_WHILE_PREPARING.to_owned());
     }
+    let _folder = folders
+        .reserve(&install_root)
+        .ok_or("The game folder is being uninstalled. Wait for the uninstall to finish.")?;
 
     let forward = |progress: DownloadProgress| {
         let _ = sender.send(DownloadUpdate::Progress(progress));
@@ -421,6 +481,23 @@ pub(crate) fn human_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uninstall_and_depot_workers_exclude_overlapping_folders_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join("Game");
+        std::fs::create_dir(&game).unwrap();
+        let folders = InstallFolders::default();
+        let worker = folders.clone();
+        let active = worker.reserve(&game).unwrap();
+        assert!(folders.reserve(&game).is_none());
+        assert!(folders.reserve(temp.path()).is_none());
+        assert!(folders.reserve(&game.join("new")).is_none());
+        assert!(folders.reserve(&temp.path().join("Game 2")).is_some());
+        drop(active);
+        assert!(folders.reserve(&game).is_some());
+    }
+
     #[test]
     fn completion_rate_counts_uncompressed_and_cached_bytes_and_resets_on_stage_change() {
         let now = Instant::now();
