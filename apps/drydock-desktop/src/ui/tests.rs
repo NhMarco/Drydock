@@ -1502,17 +1502,22 @@ fn wait_for_uninstall(app: &mut DrydockApp) {
     assert!(app.uninstall.is_none() && app.busy_label.is_none());
 }
 
+fn queue_repair_behind_download(app: &mut DrydockApp) -> mpsc::Sender<DownloadUpdate> {
+    let tx = verify_with_queue(app);
+    let running = app.download_job.as_mut().unwrap();
+    running.app_id = 1;
+    running.kind = DownloadKind::Download;
+    app.settings.download_queue.truncate(1);
+    app.enqueue_download(730, "Review".into(), false, None);
+    tx
+}
+
 #[test]
 fn uninstall_removes_a_queued_repair_before_another_download_can_advance() {
     for uninstall_first in [false, true] {
         let (dir, mut app) = isolated_app();
         install_two_copies(&mut app, dir.path());
-        let tx = verify_with_queue(&mut app);
-        let running = app.download_job.as_mut().unwrap();
-        running.app_id = 1;
-        running.kind = DownloadKind::Download;
-        app.settings.download_queue.truncate(1);
-        app.enqueue_download(730, "Review".into(), false, None);
+        let tx = queue_repair_behind_download(&mut app);
         // A missing target makes the next job observable without a network request.
         let next = dir.path().join("Next");
         app.settings.installed_games.insert(
@@ -1523,10 +1528,7 @@ fn uninstall_removes_a_queued_repair_before_another_download_can_advance() {
             },
         );
         app.enqueue_download(2, "Next".into(), false, None);
-        app.confirm_uninstall(730, |prompt| {
-            assert!(prompt.contains("download queue") && prompt.contains("RegisteredCopy"));
-            true
-        });
+        app.start_uninstall(730, "Review".into(), dir.path().join("RegisteredCopy"));
         let saved = Settings::load(&app.paths.settings_file()).unwrap();
         assert_eq!(
             saved.download_queue.iter().map(|q| q.app_id).collect::<Vec<_>>(),
@@ -1557,17 +1559,44 @@ fn uninstall_removes_a_queued_repair_before_another_download_can_advance() {
 }
 
 #[test]
-fn cancelled_uninstall_and_failed_save_preserve_queue_and_files() {
+fn uninstall_removes_the_waiting_front_while_the_previous_download_is_stopping() {
+    let (dir, mut app) = isolated_app();
+    install_two_copies(&mut app, dir.path());
+    let tx = queue_repair_behind_download(&mut app);
+    app.activate_download(730);
+    assert!(app.download_switch_pending);
+    assert_eq!(app.settings.download_queue[0].app_id, 730);
+
+    app.start_uninstall(730, "Review".into(), dir.path().join("RegisteredCopy"));
+    let saved = Settings::load(&app.paths.settings_file()).unwrap();
+    assert_eq!(saved.download_queue.len(), 1);
+    assert_eq!(saved.download_queue[0].app_id, 1);
+    app.offline_mode = true; // Keep the resumed download from contacting a provider.
+    tx.send(DownloadUpdate::Finished(Err("cancelled".into())))
+        .unwrap();
+    app.poll_download();
+    wait_for_uninstall(&mut app);
+    assert!(!app.download_switch_pending && !app.download_paused);
+    assert!(!app.settings.installed_games.contains_key(&730));
+}
+
+#[test]
+fn uninstall_keeps_queue_and_files_when_saving_is_disabled_or_fails() {
     let (dir, mut app) = isolated_app();
     install_two_copies(&mut app, dir.path());
     app.download_paused = true;
     app.enqueue_download(730, "Review".into(), false, None);
     app.download_error = Some("paused repair".into());
     let previous = app.settings.download_queue.clone();
-    app.confirm_uninstall(730, |_| false);
-    assert!(app.uninstall.is_none() && !app.status_error);
+    let root = dir.path().join("RegisteredCopy");
+    app.settings_read_only = true;
+    app.start_uninstall(730, "Review".into(), root.clone());
+    assert!(app.uninstall.is_none() && app.status_error && root.is_dir());
+    assert_eq!(app.settings.download_queue, previous);
+    app.settings_read_only = false;
+    app.status_error = false;
     fs::create_dir_all(app.paths.settings_file().with_extension("json.new")).unwrap();
-    app.confirm_uninstall(730, |_| true);
+    app.start_uninstall(730, "Review".into(), root.clone());
     assert!(app.uninstall.is_none() && app.status_error);
     assert_eq!(app.settings.download_queue, previous);
     assert_eq!(
@@ -1575,12 +1604,8 @@ fn cancelled_uninstall_and_failed_save_preserve_queue_and_files() {
         previous
     );
     assert!(app.download_paused && app.download_error.as_deref() == Some("paused repair"));
-    assert!(dir.path().join("RegisteredCopy").exists());
-    assert!(
-        app.install_folders
-            .reserve(&dir.path().join("RegisteredCopy"))
-            .is_some()
-    );
+    assert!(root.is_dir());
+    assert!(app.install_folders.reserve(&root).is_some());
 }
 
 #[test]
@@ -1594,7 +1619,7 @@ fn uninstall_clears_only_the_removed_fronts_error_and_keeps_an_intentional_pause
             app.enqueue_download(2, "Next".into(), false, None);
         }
         app.download_error = Some("old repair error".into());
-        app.confirm_uninstall(730, |_| true);
+        app.start_uninstall(730, "Review".into(), dir.path().join("RegisteredCopy"));
         wait_for_uninstall(&mut app);
         assert_eq!(app.download_paused, more);
         assert!(app.download_error.is_none() && app.download_job.is_none());
@@ -1611,7 +1636,7 @@ fn uninstall_refuses_active_jobs_and_blocks_conflicting_starts_until_failure_is_
         let job = app.download_job.as_mut().unwrap();
         job.kind = kind;
         job.app_id = 730;
-        app.confirm_uninstall(730, |_| panic!("active job must block confirmation"));
+        app.uninstall_drydock_game(730);
         assert!(app.status_error && app.uninstall.is_none());
     }
     app.download_job = None;
@@ -1706,31 +1731,6 @@ fn verify_with_queue(app: &mut DrydockApp) -> mpsc::Sender<DownloadUpdate> {
         finished: None,
     });
     tx
-}
-
-#[test]
-fn dismissing_a_verify_continues_waiting_downloads_unless_paused() {
-    for paused in [false, true] {
-        let (dir, mut app) = isolated_app();
-        let tx = verify_with_queue(&mut app);
-        app.download_paused = paused;
-        // Stop at a folder check instead of contacting a provider.
-        app.settings.download_queue[0].install_dir = Some(dir.path().join("Old"));
-        tx.send(DownloadUpdate::Finished(Ok("Verified".into()))).unwrap();
-        app.poll_download();
-        assert!(app.download_job.as_ref().unwrap().finished.is_some());
-        assert!(app.download_error.is_none());
-        app.set_artwork_online(false);
-        let labels = rendered_labels(&app.ctx.clone(), |ui| app.downloads_page(ui));
-        assert!(
-            labels.contains(if paused { "DISMISS" } else { "CONTINUE QUEUE" }),
-            "{labels}"
-        );
-        app.dismiss_verify();
-        assert!(app.download_job.is_none());
-        assert_eq!(app.download_error.is_some(), !paused);
-        assert!(app.download_paused);
-    }
 }
 
 #[test]

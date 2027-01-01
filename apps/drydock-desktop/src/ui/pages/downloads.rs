@@ -402,18 +402,29 @@ impl DrydockApp {
         self.apply_queue_effect(effect, "Switching download…", previous)
     }
 
-    /// Uninstall must never start the next worker or proceed with an unsaved queue change.
-    pub(in crate::ui) fn dequeue_for_uninstall(&mut self, app_id: u32) -> bool {
+    /// Removes a waiting download by App ID without starting the next one. The front can still be
+    /// waiting while a verify is shown or START NOW is stopping the previous download.
+    pub(in crate::ui) fn remove_queued_download(&mut self, app_id: u32) -> bool {
         let previous = self.settings.download_queue.clone();
-        self.settings
-            .download_queue
-            .retain(|entry| entry.app_id != app_id);
-        if self.persist_settings().is_err() {
-            self.settings.download_queue = previous;
+        let waiting_front = previous.first().is_some_and(|front| front.app_id == app_id)
+            && !self.download_job.as_ref().is_some_and(|job| {
+                job.app_id == app_id && job.kind == DownloadKind::Download && job.finished.is_none()
+            });
+        let effect = if waiting_front {
+            self.settings.download_queue.remove(0);
+            QueueEffect::PersistOnly
+        } else {
+            download_queue::remove_queued(&mut self.settings.download_queue, app_id)
+        };
+        if effect == QueueEffect::Unchanged
+            || !self.apply_queue_effect(effect, "Switching download…", previous)
+        {
             return false;
         }
-        if previous.first().is_some_and(|front| front.app_id == app_id) {
-            self.clear_removed_front();
+        if waiting_front {
+            // Both belonged to the entry just removed; the pause stays for the ones behind it.
+            self.download_error = None;
+            self.download_paused &= !self.settings.download_queue.is_empty();
         }
         if self
             .download_last
@@ -423,29 +434,6 @@ impl DrydockApp {
             self.download_last = None;
         }
         true
-    }
-
-    fn clear_removed_front(&mut self) {
-        self.download_error = None;
-        self.download_paused &= !self.settings.download_queue.is_empty();
-    }
-
-    /// Removes a download listed under UP NEXT by App ID. While a verify is shown that includes the
-    /// front entry, which goes without starting the next one.
-    pub(in crate::ui) fn remove_queued_download(&mut self, app_id: u32) {
-        let previous = self.settings.download_queue.clone();
-        let waiting_front =
-            !self.download_job_is_download() && previous.first().is_some_and(|front| front.app_id == app_id);
-        let effect = if waiting_front {
-            self.settings.download_queue.remove(0);
-            QueueEffect::PersistOnly
-        } else {
-            download_queue::remove_queued(&mut self.settings.download_queue, app_id)
-        };
-        if self.apply_queue_effect(effect, "Switching download…", previous) && waiting_front {
-            // Both belonged to the entry just removed; the pause stays for the ones behind it.
-            self.clear_removed_front();
-        }
     }
 
     /// Makes a queued download the current one: moves it to the front and starts it. Whatever was
@@ -681,17 +669,6 @@ impl DrydockApp {
                     self.start_front_download();
                 }
             }
-        }
-    }
-
-    /// Keep a verify result visible until acknowledged, then release the queue it was holding up.
-    pub(in crate::ui) fn dismiss_verify(&mut self) {
-        if self.download_running() {
-            return;
-        }
-        self.download_job = None;
-        if !self.download_paused {
-            self.start_front_download();
         }
     }
 
@@ -967,18 +944,17 @@ impl DrydockApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if is_verify {
                     match &verify_finished {
-                        Some(result) => {
-                            let label = if queue_len > 0 && !self.download_paused && !self.offline_mode {
-                                "CONTINUE QUEUE"
-                            } else {
-                                "DISMISS"
-                            };
-                            dismiss = ui.add(primary_button(label)).clicked();
-                            let (message, color) = match result {
-                                Ok(message) => (message, VERDIGRIS),
-                                Err(message) => (message, DANGER),
-                            };
-                            ui.label(RichText::new(message).size(10.5).color(color));
+                        Some(Ok(message)) => {
+                            if ui.add(primary_button("DISMISS")).clicked() {
+                                dismiss = true;
+                            }
+                            ui.label(RichText::new(message).size(10.5).color(VERDIGRIS));
+                        }
+                        Some(Err(message)) => {
+                            if ui.add(primary_button("DISMISS")).clicked() {
+                                dismiss = true;
+                            }
+                            ui.label(RichText::new(message).size(10.5).color(DANGER));
                         }
                         None => {
                             if ui.add(ghost_button("CANCEL")).clicked() {
@@ -1124,7 +1100,6 @@ impl DrydockApp {
                 .as_ref()
                 .is_some_and(|(pending, _)| *pending == app_id);
             self.status = if self.abandon_preparing_job() {
-                dismiss = true;
                 if for_activation {
                     "Verify cancelled — the activation was not started.".into()
                 } else {
@@ -1136,7 +1111,7 @@ impl DrydockApp {
             self.status_error = false;
         }
         if dismiss {
-            self.dismiss_verify();
+            self.download_job = None;
         }
         if let Some(app_id) = remove_queued {
             self.remove_queued_download(app_id);
